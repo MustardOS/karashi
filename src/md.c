@@ -1125,7 +1125,6 @@ void karashi_md_run_frame(struct karashi_md *machine) {
 		karashi_md_reset(machine);
 	unsigned lines = machine->vdp.lines;
 	unsigned height = karashi_mdvdp_height(&machine->vdp);
-	uint16_t vertical_scroll[2] = {machine->vdp.vsram[0], machine->vdp.vsram[1]};
 	unsigned line;
 
 	machine->audio_frames = 0;
@@ -1140,7 +1139,7 @@ void karashi_md_run_frame(struct karashi_md *machine) {
 			/* Include early display-enable writes when leaving forced blank. */
 			if (!(machine->vdp.registers[1] & 0x40)) run_cpu(machine, start + KARASHI_MD_DISPLAY_SAMPLE_MCLK);
 			karashi_mdvdp_render_line_mask(
-				&machine->vdp, line, vertical_scroll, row, machine->mars_present ? machine->backdrop : NULL
+				&machine->vdp, line, machine->vdp.vertical_scroll, row, machine->mars_present ? machine->backdrop : NULL
 			);
 			if (machine->mars_present) karashi_mars_render_line(&machine->mars, line, row, machine->backdrop);
 		}
@@ -1153,7 +1152,7 @@ void karashi_md_run_frame(struct karashi_md *machine) {
 		update_irq(machine);
 		run_cpu(machine, start + KARASHI_MD_HBLANK_MCLK);
 		/* Full-plane scroll is fetched before the raster handler updates VSRAM for a later line. */
-		memcpy(vertical_scroll, machine->vdp.vsram, sizeof(vertical_scroll));
+		memcpy(machine->vdp.vertical_scroll, machine->vdp.vsram, sizeof(machine->vdp.vertical_scroll));
 		karashi_mdvdp_end_active(&machine->vdp);
 		if (machine->mars_present) karashi_mars_end_active(&machine->mars);
 		update_irq(machine);

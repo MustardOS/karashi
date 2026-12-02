@@ -973,6 +973,9 @@ int main(void) {
 	machine.io_data[0] = 0;
 	assert((machine.controller[0] & (KARASHI_MD_PAD_A | KARASHI_MD_PAD_START)) != 0);
 
+	/* Model a VSRAM write after the last HBlank fetch, before saving. */
+	machine.vdp.vsram[0] = 8;
+	machine.vdp.vsram[1] = 16;
 	assert(karashi_state_writer_begin(&writer, state, sizeof(state), 4, 1));
 	assert(karashi_md_save(&machine, &writer));
 	assert(karashi_state_writer_finish(&writer, &state_size));
@@ -994,6 +997,11 @@ int main(void) {
 	assert(machine.vdp.dma_context == &machine);
 	assert(machine.cpu.bus.read_map[0xe0] == machine.work_ram);
 	assert(machine.cpu.bus.write_map[0xe0] == machine.work_ram);
+	assert(machine.vdp.vertical_scroll[0] == 0 && machine.vdp.vertical_scroll[1] == 0);
+	karashi_md_run_frame(&machine);
+	assert(machine.video[0] == KARASHI_PIXEL(255, 0, 0));
+	assert(machine.video[KARASHI_MD_WIDTH] == KARASHI_PIXEL(0, 0, 0));
+	assert(machine.vdp.vertical_scroll[0] == 8 && machine.vdp.vertical_scroll[1] == 16);
 	puts("Mega Drive reset, memory map, product SRAM, SF-004, T-5740 SPI, J-Cart, VDP, Z80 bus, pads, save RAM, FM timers, regions, TMSS and state: pass");
 	return 0;
 }

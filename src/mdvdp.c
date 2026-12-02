@@ -811,6 +811,11 @@ bool karashi_mdvdp_save(const struct karashi_mdvdp *vdp, struct karashi_state_wr
 	for (index = 0; index < KARASHI_MD_CRAM_SIZE; index++) karashi_state_write_u16(writer, vdp->cram[index]);
 	for (index = 0; index < KARASHI_MD_VSRAM_SIZE; index++) karashi_state_write_u16(writer, vdp->vsram[index]);
 	karashi_state_write_bytes(writer, vdp->registers, sizeof(vdp->registers));
+	/* The v20 register block reserves eight bytes after the 24 hardware registers.
+	   Store the latch as a delta so older zero-filled blocks restore live VSRAM. */
+	for (index = 0; index < 2; index++)
+		karashi_state_write_u16(writer, vdp->vertical_scroll[index] ^ vdp->vsram[index]);
+	karashi_state_write_u32(writer, 0);
 	karashi_state_write_u32(writer, vdp->address);
 	for (index = 0; index < 4; index++) karashi_state_write_u64(writer, vdp->fifo_finish[index]);
 	karashi_state_write_u64(writer, vdp->dma_finish);
@@ -845,6 +850,13 @@ bool karashi_mdvdp_load(struct karashi_mdvdp *vdp, struct karashi_state_reader *
 		loaded = karashi_state_read_u16(reader, &vdp->vsram[index]) && loaded;
 	}
 	loaded = karashi_state_read_bytes(reader, vdp->registers, sizeof(vdp->registers)) && loaded;
+	for (index = 0; index < 2; index++) {
+		uint16_t delta;
+		if (!karashi_state_read_u16(reader, &delta)) return false;
+		vdp->vertical_scroll[index] = (vdp->vsram[index] ^ delta) & 0x07ff;
+	}
+	uint32_t reserved;
+	loaded = karashi_state_read_u32(reader, &reserved) && loaded;
 	loaded = karashi_state_read_u32(reader, &vdp->address) && loaded;
 	for (index = 0; index < 4; index++) {
 		loaded = karashi_state_read_u64(reader, &vdp->fifo_finish[index]) && loaded;

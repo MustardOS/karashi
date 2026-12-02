@@ -182,18 +182,24 @@ static bool load_bios(const char *path, enum karashi_region region) {
 	free_bios();
 	switch (content_system) {
 		case KARASHI_SYSTEM_32X:
-			return require_system_file(BIOS_MAIN, "bios_MD.bin", 2048, 16384)
-			       && require_system_file(BIOS_MARS_68K, "32X_G_BIOS.BIN", 256, 256)
+			read_system_file(BIOS_MAIN, "bios_MD.bin", 2048, 16384);
+			return require_system_file(BIOS_MARS_68K, "32X_G_BIOS.BIN", 256, 256)
 			       && require_system_file(BIOS_MARS_MASTER, "32X_M_BIOS.BIN", 2048, 2048)
 			       && require_system_file(BIOS_MARS_SLAVE, "32X_S_BIOS.BIN", 1024, 1024);
-		case KARASHI_SYSTEM_MEGA_DRIVE: return require_system_file(BIOS_MAIN, "bios_MD.bin", 2048, 16384);
-		case KARASHI_SYSTEM_GAME_GEAR: return require_system_file(BIOS_MAIN, "bios.gg", 1024, 1024);
+		case KARASHI_SYSTEM_MEGA_DRIVE:
+			read_system_file(BIOS_MAIN, "bios_MD.bin", 2048, 16384);
+			return true;
+		case KARASHI_SYSTEM_GAME_GEAR:
+			read_system_file(BIOS_MAIN, "bios.gg", 1024, 1024);
+			return true;
 		case KARASHI_SYSTEM_MASTER_SYSTEM: {
 			const char *name = region == KARASHI_REGION_JAPAN ? "bios_J.sms"
 			                   : region == KARASHI_REGION_EXPORT_PAL ? "bios_E.sms" : "bios_U.sms";
 			if (path_has_extension(path, "gg")) return true;
-			return read_system_file(BIOS_MAIN, name, 0x2000, 0x40000)
-			       || require_system_file(BIOS_MAIN, "bios.sms", 0x2000, 0x40000);
+			if (!read_system_file(BIOS_MAIN, name, 0x2000, 0x40000)) {
+				read_system_file(BIOS_MAIN, "bios.sms", 0x2000, 0x40000);
+			}
+			return true;
 		}
 		default: return true;
 	}

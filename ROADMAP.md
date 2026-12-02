@@ -180,4 +180,4 @@
 
 - [ ] Mega-CD and Sega CD.
   - [ ] Use megadev revision `7a7246c14b845ad2f1bd3c7d73afb04cf67d83ef` as an MIT-licensed development-document reference for BIOS, gate-array, CD-ROM and subsystem bring-up.
-- [x] Required BIOS for Master System, Game Gear and Mega Drive.
+- [x] Optional BIOS boot for Master System, Game Gear and Mega Drive.

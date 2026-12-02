@@ -24,7 +24,8 @@ struct karashi_mdvdp {
 	uint8_t vram[KARASHI_MD_VRAM_SIZE];
 	uint16_t cram[KARASHI_MD_CRAM_SIZE];
 	uint16_t vsram[KARASHI_MD_VSRAM_SIZE];
-	uint8_t registers[32];
+	uint8_t registers[24];
+	uint16_t vertical_scroll[2];
 	karashi_pixel palette[KARASHI_MD_CRAM_SIZE * 3];
 	uint32_t address;
 	uint64_t fifo_finish[4];

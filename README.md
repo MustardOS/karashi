@@ -34,18 +34,17 @@ An independent Libretro core for SEGA 8-bit and 16-bit systems.
 
 ## BIOS
 
-- Is required for most, if not all, content for general accuracy.
+Karashi uses firmware from the frontend's system directory when available. Mega Drive, Master System and Game Gear boot directly from the cartridge when their BIOS is absent.
 
-| System | Files |
-|---|---|
-| Mega Drive | `bios_MD.bin` |
-| 32X | `bios_MD.bin`, `32X_G_BIOS.BIN`, `32X_M_BIOS.BIN`, `32X_S_BIOS.BIN` |
-| Master System | `bios_U.sms`, `bios_E.sms` or `bios_J.sms` by region, or `bios.sms` |
-| Game Gear | `bios.gg` |
-| SG-1000 | _none_ |
+| System | Optional firmware | Required firmware |
+|---|---|---|
+| Mega Drive | `bios_MD.bin` | None |
+| 32X | `bios_MD.bin` | `32X_G_BIOS.BIN`, `32X_M_BIOS.BIN`, `32X_S_BIOS.BIN` |
+| Master System | `bios_U.sms`, `bios_E.sms` or `bios_J.sms` by region, with `bios.sms` as a fallback | None |
+| Game Gear | `bios.gg` | None |
+| SG-1000 and SC-3000 | None | None |
 
-- Game Gear cartridges that run in Master System mode boot without a BIOS.
-- Some cartridges never pass a BIOS check similar to real consoles.
+Game Gear cartridges that run in Master System mode always boot directly from the cartridge.
 
 ## Building
 

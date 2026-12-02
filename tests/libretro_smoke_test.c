@@ -353,7 +353,6 @@ int main(int argc, char **argv) {
 	game.size = sizeof(cartridge);
 	snprintf(system_directory, sizeof(system_directory), "%s/karashi-bios-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
 	assert(mkdtemp(system_directory));
-	assert(!load_game(&game));
 	write_bios("bios_U.sms", 0x2000, 0, z80_handoff, sizeof(z80_handoff));
 	write_bios("bios_E.sms", 0x2000, 0, z80_handoff, sizeof(z80_handoff));
 	write_bios("bios.gg", 0x400, 0, z80_handoff, sizeof(z80_handoff));
@@ -460,13 +459,52 @@ int main(int argc, char **argv) {
 	assert(video_frames == 21);
 	free(state);
 	unload_game();
-	deinit();
-	dlclose(library);
 	remove_bios("bios_U.sms");
 	remove_bios("bios_E.sms");
 	remove_bios("bios.gg");
 	remove_bios("bios_MD.bin");
+	/* Each cartridge writes a marker to system RAM on direct boot. */
+	static const uint8_t md_marker[] = {0x13, 0xfc, 0, 0x5a, 0, 0xff, 1, 0, 0x60, 0xfe};
+	memcpy(cartridge + 0x100, md_marker, sizeof(md_marker));
+	assert(load_game(&game));
+	run();
+	ram = get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+	assert(ram[0x100] == 0x5a);
+	unload_game();
+
+	static const uint8_t z80_marker[] = {0x3e, 0x5a, 0x32, 0, 0xc1, 0x76};
+	memcpy(cartridge, z80_marker, sizeof(z80_marker));
+	game.path = "karashi-diagnostic.sms";
+	expected_height = 192;
+	assert(load_game(&game));
+	run();
+	ram = get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+	assert(ram[0x100] == 0x5a);
+	unload_game();
+
+	game.path = "karashi-diagnostic.gg";
+	expected_width = 160;
+	expected_height = 144;
+	assert(load_game(&game));
+	run();
+	ram = get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+	assert(ram[0x100] == 0x5a);
+	unload_game();
+
+	game.path = "karashi-diagnostic.32x";
+	assert(!load_game(&game));
+	write_bios("32X_G_BIOS.BIN", 256, 0, diagnostic, sizeof(diagnostic));
+	write_bios("32X_M_BIOS.BIN", 2048, 0, diagnostic, sizeof(diagnostic));
+	assert(!load_game(&game));
+	write_bios("32X_S_BIOS.BIN", 1024, 0, diagnostic, sizeof(diagnostic));
+	assert(load_game(&game));
+	unload_game();
+	remove_bios("32X_G_BIOS.BIN");
+	remove_bios("32X_M_BIOS.BIN");
+	remove_bios("32X_S_BIOS.BIN");
+	deinit();
+	dlclose(library);
 	rmdir(system_directory);
-	puts("libretro lifecycle, required BIOS and frame delivery: pass");
+	puts("libretro lifecycle, BIOS and direct cartridge boot, and frame delivery: pass");
 	return 0;
 }
