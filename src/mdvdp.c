@@ -487,35 +487,61 @@ void karashi_mdvdp_end_active(struct karashi_mdvdp *vdp) {
 static void draw_tile(
 	const struct karashi_mdvdp *vdp, uint16_t name, unsigned row, unsigned cell_height, uint8_t *output
 ) {
-	uint64_t attribute = (((name >> 9) & 0x30) | (name & 0x8000 ? PIXEL_PRIORITY : 0)) * UINT64_C(0x0101010101010101);
+	uint32_t attribute = (((name >> 9) & 0x30) | (name & 0x8000 ? PIXEL_PRIORITY : 0)) * UINT32_C(0x01010101);
 	unsigned address;
 	const uint8_t *pattern;
-	uint64_t pixels;
+	uint32_t low;
+	uint32_t high;
 
 	if (name & 0x1000) row = cell_height - 1 - row;
 	address = cell_height == 16 ? (name & 0x03ff) << 6 : (name & 0x07ff) << 5;
 	pattern = vdp->vram + ((address + row * 4) & 0xfffc);
 	if (name & 0x0800) {
-		pixels = (uint64_t) nibbles_flipped[pattern[3]] | (uint64_t) nibbles_flipped[pattern[2]] << 16
-		         | (uint64_t) nibbles_flipped[pattern[1]] << 32 | (uint64_t) nibbles_flipped[pattern[0]] << 48;
+		low = (uint32_t) nibbles_flipped[pattern[3]] | (uint32_t) nibbles_flipped[pattern[2]] << 16;
+		high = (uint32_t) nibbles_flipped[pattern[1]] | (uint32_t) nibbles_flipped[pattern[0]] << 16;
 	} else {
-		pixels = (uint64_t) nibbles[pattern[0]] | (uint64_t) nibbles[pattern[1]] << 16
-		         | (uint64_t) nibbles[pattern[2]] << 32 | (uint64_t) nibbles[pattern[3]] << 48;
+		low = (uint32_t) nibbles[pattern[0]] | (uint32_t) nibbles[pattern[1]] << 16;
+		high = (uint32_t) nibbles[pattern[2]] | (uint32_t) nibbles[pattern[3]] << 16;
 	}
-	pixels |= attribute;
-	output[0] = (uint8_t) pixels;
-	output[1] = (uint8_t) (pixels >> 8);
-	output[2] = (uint8_t) (pixels >> 16);
-	output[3] = (uint8_t) (pixels >> 24);
-	output[4] = (uint8_t) (pixels >> 32);
-	output[5] = (uint8_t) (pixels >> 40);
-	output[6] = (uint8_t) (pixels >> 48);
-	output[7] = (uint8_t) (pixels >> 56);
+	low |= attribute;
+	high |= attribute;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	memcpy(output, &low, 4);
+	memcpy(output + 4, &high, 4);
+#else
+	output[0] = (uint8_t) low;
+	output[1] = (uint8_t) (low >> 8);
+	output[2] = (uint8_t) (low >> 16);
+	output[3] = (uint8_t) (low >> 24);
+	output[4] = (uint8_t) high;
+	output[5] = (uint8_t) (high >> 8);
+	output[6] = (uint8_t) (high >> 16);
+	output[7] = (uint8_t) (high >> 24);
+#endif
 }
 
-static uint64_t load64(const uint8_t *data) {
-	return (uint64_t) data[0] | (uint64_t) data[1] << 8 | (uint64_t) data[2] << 16 | (uint64_t) data[3] << 24
-	       | (uint64_t) data[4] << 32 | (uint64_t) data[5] << 40 | (uint64_t) data[6] << 48 | (uint64_t) data[7] << 56;
+#if UINTPTR_MAX > 0xffffffffu
+typedef uint64_t lane_t;
+#else
+typedef uint32_t lane_t;
+#endif
+#define LANE_BYTES ((unsigned) sizeof(lane_t))
+#define LANE_ONES  ((lane_t) -1 / 0xff)
+
+static lane_t load_lane(const uint8_t *data) {
+	lane_t value = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	memcpy(&value, data, sizeof(value));
+#else
+	unsigned index;
+
+	for (index = 0; index < LANE_BYTES; index++) value |= (lane_t) data[index] << (index * 8);
+#endif
+	return value;
+}
+
+static lane_t byte_mask(lane_t bits) {
+	return (bits << 8) - bits;
 }
 
 static uint16_t vram_word(const struct karashi_mdvdp *vdp, unsigned address) {
@@ -734,19 +760,20 @@ void karashi_mdvdp_render_line_mask(
 	render_plane_a(vdp, line, field_line, width, vertical_scroll[0], plane_a);
 	render_sprites(vdp, field_line, width, sprites);
 	if (!shade) {
-		const uint64_t ones = UINT64_C(0x0101010101010101);
-		const uint64_t low = UINT64_C(0x0f0f0f0f0f0f0f0f);
-		for (x = 0; x < width; x += 8) {
-			uint64_t pa = load64(a + x);
-			uint64_t pb = load64(b + x);
-			uint64_t ps = load64(s + x);
-			uint64_t oa = ((((pa & low) + low) >> 4) & ones) * 0xff;
-			uint64_t ob = ((((pb & low) + low) >> 4) & ones) * 0xff;
-			uint64_t os = ((((ps & low) + low) >> 4) & ones) * 0xff;
-			uint64_t ha = oa & (((pa >> 6) & ones) * 0xff);
-			uint64_t hb = ob & (((pb >> 6) & ones) * 0xff);
-			uint64_t hs = os & (((ps >> 6) & ones) * 0xff);
-			uint64_t pixels = background * ones;
+		const lane_t ones = LANE_ONES;
+		const lane_t low = LANE_ONES * 0x0f;
+		const lane_t fill = background * LANE_ONES;
+		for (x = 0; x < width; x += LANE_BYTES) {
+			lane_t pa = load_lane(a + x);
+			lane_t pb = load_lane(b + x);
+			lane_t ps = load_lane(s + x);
+			lane_t oa = byte_mask((((pa & low) + low) >> 4) & ones);
+			lane_t ob = byte_mask((((pb & low) + low) >> 4) & ones);
+			lane_t os = byte_mask((((ps & low) + low) >> 4) & ones);
+			lane_t ha = oa & byte_mask((pa >> 6) & ones);
+			lane_t hb = ob & byte_mask((pb >> 6) & ones);
+			lane_t hs = os & byte_mask((ps >> 6) & ones);
+			lane_t pixels = fill;
 			unsigned index;
 			pixels = (pixels & ~ob) | (pb & ob);
 			pixels = (pixels & ~oa) | (pa & oa);
@@ -754,17 +781,10 @@ void karashi_mdvdp_render_line_mask(
 			pixels = (pixels & ~hb) | (pb & hb);
 			pixels = (pixels & ~ha) | (pa & ha);
 			pixels = (pixels & ~hs) | (ps & hs);
-			output[x] = palette[pixels & 0x3f];
-			output[x + 1] = palette[(pixels >> 8) & 0x3f];
-			output[x + 2] = palette[(pixels >> 16) & 0x3f];
-			output[x + 3] = palette[(pixels >> 24) & 0x3f];
-			output[x + 4] = palette[(pixels >> 32) & 0x3f];
-			output[x + 5] = palette[(pixels >> 40) & 0x3f];
-			output[x + 6] = palette[(pixels >> 48) & 0x3f];
-			output[x + 7] = palette[(pixels >> 56) & 0x3f];
+			for (index = 0; index < LANE_BYTES; index++) output[x + index] = palette[(pixels >> (index * 8)) & 0x3f];
 			if (backdrop) {
-				uint64_t opaque = oa | ob | os;
-				for (index = 0; index < 8; index++) backdrop[x + index] = !((opaque >> (index * 8)) & 1);
+				lane_t opaque = oa | ob | os;
+				for (index = 0; index < LANE_BYTES; index++) backdrop[x + index] = !((opaque >> (index * 8)) & 1);
 			}
 		}
 	} else {

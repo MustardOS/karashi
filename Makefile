@@ -47,7 +47,7 @@ $(BUILD_DIR)/%.o: src/%.c
 -include $(OBJECTS:.o=.d)
 
 $(CORE): $(OBJECTS) link.T
-	$(CC) $(LDFLAGS) -o $@ $(OBJECTS) -lm
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJECTS) -lm
 
 $(BUILD_DIR)/%_test: tests/%_test.c $(HARDWARE) $(wildcard src/*.h)
 	@mkdir -p $(dir $@)

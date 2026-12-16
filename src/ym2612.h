@@ -42,6 +42,9 @@ struct karashi_ym2612_channel {
 	uint8_t vibrato_depth;
 	bool left;
 	bool right;
+	bool quiet;
+	uint16_t vibrato_key;
+	uint32_t vibrato_increment[4];
 };
 
 struct karashi_ym2612 {

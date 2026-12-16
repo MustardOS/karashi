@@ -1518,10 +1518,19 @@ static void remember_loop(struct karashi_m68k *cpu, bool self) {
 	memcpy(cpu->loop_regs + 8, cpu->a, sizeof(cpu->a));
 }
 
+static bool same_registers(const uint32_t *saved, const uint32_t *live) {
+	unsigned index;
+
+	for (index = 0; index < 8; index++) {
+		if (saved[index] != live[index]) return false;
+	}
+	return true;
+}
+
 static bool loop_repeats(const struct karashi_m68k *cpu) {
 	return cpu->loop_valid && !cpu->loop_self && cpu->loop_pc == cpu->pc && cpu->loop_events == cpu->bus_events && cpu->loop_sr == cpu->sr
-	       && !(cpu->sr & SR_TRACE) && !memcmp(cpu->loop_regs, cpu->d, sizeof(cpu->d))
-	       && !memcmp(cpu->loop_regs + 8, cpu->a, sizeof(cpu->a));
+	       && !(cpu->sr & SR_TRACE) && same_registers(cpu->loop_regs, cpu->d)
+	       && same_registers(cpu->loop_regs + 8, cpu->a);
 }
 
 static void skip_loop(struct karashi_m68k *cpu, uint32_t start, uint64_t limit) {

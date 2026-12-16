@@ -27,7 +27,8 @@ static void fm_sync(struct karashi_md *machine, uint64_t target) {
 	unsigned frames;
 
 	if (target <= machine->fm_clock) return;
-	frames = (unsigned) ((target - machine->fm_clock) / KARASHI_MD_FM_MCLK);
+	if (target - machine->fm_clock <= UINT32_MAX) frames = (uint32_t) (target - machine->fm_clock) / KARASHI_MD_FM_MCLK;
+	else frames = (unsigned) ((target - machine->fm_clock) / KARASHI_MD_FM_MCLK);
 	if (!frames) return;
 	machine->fm_clock += (uint64_t) frames * KARASHI_MD_FM_MCLK;
 	if (frames > KARASHI_MD_FM_CAPACITY - machine->fm_frames) {
@@ -49,8 +50,13 @@ static void psg_sync(struct karashi_md *machine, uint64_t target) {
 	if (target <= machine->psg_clock) return;
 	elapsed = target - machine->psg_clock;
 	scaled = machine->audio_clock + elapsed * KARASHI_MD_SAMPLE_RATE;
-	frames = (unsigned) (scaled / machine->master_clock);
-	machine->audio_clock = (uint32_t) (scaled % machine->master_clock);
+	if (scaled <= UINT32_MAX) {
+		frames = (uint32_t) scaled / machine->master_clock;
+		machine->audio_clock = (uint32_t) scaled % machine->master_clock;
+	} else {
+		frames = (unsigned) (scaled / machine->master_clock);
+		machine->audio_clock = (uint32_t) (scaled % machine->master_clock);
+	}
 	machine->psg_clock = target;
 	if (frames > KARASHI_MD_AUDIO_CAPACITY - machine->audio_frames) {
 		frames = KARASHI_MD_AUDIO_CAPACITY - machine->audio_frames;
@@ -1088,7 +1094,10 @@ static void run_cpu(struct karashi_md *machine, uint64_t target) {
 		if (machine->mars_present && machine->cpu.cycles * 7 + KARASHI_MD_MARS_SLICE < target) {
 			slice = machine->cpu.cycles * 7 + KARASHI_MD_MARS_SLICE;
 		}
-		run_main_cpu(&machine->cpu, (slice + 6) / 7);
+		uint64_t ahead = slice - machine->cpu.cycles * 7;
+		run_main_cpu(
+			&machine->cpu, machine->cpu.cycles + (ahead <= UINT32_MAX - 6 ? ((uint32_t) ahead + 6) / 7 : (ahead + 6) / 7)
+		);
 		if (machine->mars_present) karashi_mars_run(&machine->mars, machine->cpu.cycles * 7);
 	}
 	if (machine->mars_present) karashi_mars_run(&machine->mars, target);

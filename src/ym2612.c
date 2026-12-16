@@ -101,6 +101,7 @@ static void update_channel(struct karashi_ym2612 *chip, struct karashi_ym2612_ch
 		op->key_code = (uint8_t) key_code(frequency, block);
 		op->increment = phase_increment(op, frequency * 2, block);
 	}
+	channel->vibrato_key = 0xffff;
 }
 
 static unsigned envelope_rate(const struct karashi_ym2612_operator *op, unsigned rate) {
@@ -285,6 +286,16 @@ uint8_t karashi_ym2612_read_at(const struct karashi_ym2612 *chip, uint64_t maste
 	return (uint8_t) (chip->status | (master_clock < chip->busy_until ? 0x80 : 0));
 }
 
+static bool silent(const struct karashi_ym2612_channel *channel) {
+	unsigned index;
+
+	for (index = 0; index < 4; index++) {
+		const struct karashi_ym2612_operator *op = &channel->op[index];
+		if ((op->ssg & 8) || op->level + op->total_level < LEVEL_MAX) return false;
+	}
+	return true;
+}
+
 static void step_timers(struct karashi_ym2612 *chip) {
 	if (chip->timer_control & 1) {
 		if (++chip->timer_a_counter >= 1024) {
@@ -299,6 +310,7 @@ static void step_timers(struct karashi_ym2612 *chip) {
 						op->key = false;
 					}
 				}
+				chip->channel[2].quiet = silent(&chip->channel[2]);
 			}
 		}
 	}
@@ -391,16 +403,6 @@ static int32_t operator_output(
 	return position & 0x200 ? -(int32_t) power[attenuation] : (int32_t) power[attenuation];
 }
 
-static bool silent(const struct karashi_ym2612_channel *channel) {
-	unsigned index;
-
-	for (index = 0; index < 4; index++) {
-		const struct karashi_ym2612_operator *op = &channel->op[index];
-		if ((op->ssg & 8) || op->level + op->total_level < LEVEL_MAX) return false;
-	}
-	return true;
-}
-
 static int32_t channel_output(struct karashi_ym2612 *chip, struct karashi_ym2612_channel *channel) {
 	struct karashi_ym2612_operator *op = channel->op;
 	unsigned step = chip->lfo_counter;
@@ -419,22 +421,28 @@ static int32_t channel_output(struct karashi_ym2612 *chip, struct karashi_ym2612
 		tremolo = (wave << 1) >> shift[channel->tremolo_depth];
 	}
 	if (chip->lfo_enabled && channel->vibrato_depth) {
-		unsigned position = (step >> 2) & 7;
-		unsigned magnitude = step & 32 ? 7 - position : position;
-		for (index = 0; index < 4; index++) {
-			unsigned frequency;
-			unsigned block;
-			int32_t delta;
-			operator_frequency(chip, channel, index, &frequency, &block);
-			delta = (int32_t) (frequency * 2 * vibrato_ratio[channel->vibrato_depth] * magnitude / 7 >> 16);
-			if (step & 64) delta = -delta;
-			op[index].phase += phase_increment(&op[index], (unsigned) ((int32_t) (frequency * 2) + delta), block);
+		unsigned key = step | (unsigned) channel->vibrato_depth << 7;
+		if (channel->vibrato_key != key) {
+			unsigned position = (step >> 2) & 7;
+			unsigned magnitude = step & 32 ? 7 - position : position;
+			for (index = 0; index < 4; index++) {
+				unsigned frequency;
+				unsigned block;
+				int32_t delta;
+				operator_frequency(chip, channel, index, &frequency, &block);
+				delta = (int32_t) (frequency * 2 * vibrato_ratio[channel->vibrato_depth] * magnitude / 7 >> 16);
+				if (step & 64) delta = -delta;
+				channel->vibrato_increment[index]
+					= phase_increment(&op[index], (unsigned) ((int32_t) (frequency * 2) + delta), block);
+			}
+			channel->vibrato_key = (uint16_t) key;
 		}
+		for (index = 0; index < 4; index++) op[index].phase += channel->vibrato_increment[index];
 	} else {
 		for (index = 0; index < 4; index++) op[index].phase += op[index].increment;
 	}
 	for (index = 0; index < 4; index++) op[index].phase &= 0xfffff;
-	if (silent(channel)) {
+	if (channel->quiet) {
 		op[0].previous = op[0].output;
 		op[0].output = 0;
 		return 0;
@@ -498,6 +506,7 @@ void karashi_ym2612_generate(struct karashi_ym2612 *chip, int16_t *stereo, size_
 	unsigned number;
 	unsigned index;
 
+	for (number = 0; number < 6; number++) chip->channel[number].quiet = silent(&chip->channel[number]);
 	for (frame = 0; frame < frames; frame++) {
 		int32_t left = 0;
 		int32_t right = 0;
@@ -513,6 +522,7 @@ void karashi_ym2612_generate(struct karashi_ym2612 *chip, int16_t *stereo, size_
 			if (!chip->envelope_counter) chip->envelope_counter = 1;
 			for (number = 0; number < 6; number++) {
 				for (index = 0; index < 4; index++) step_envelope(chip, &chip->channel[number].op[index]);
+				chip->channel[number].quiet = silent(&chip->channel[number]);
 			}
 		}
 		for (number = 0; number < 6; number++) {
@@ -595,7 +605,7 @@ bool karashi_ym2612_load(struct karashi_ym2612 *chip, struct karashi_state_reade
 		for (address = 0xb0; address < 0xb8; address++) write_register(chip, part, address, registers[part][address]);
 	}
 	for (number = 0; number < 6; number++) {
-		uint32_t value;
+		uint32_t value = 0;
 		for (index = 0; index < 4; index++) {
 			struct karashi_ym2612_operator *op = &chip->channel[number].op[index];
 			loaded = karashi_state_read_u32(reader, &op->phase) && loaded;

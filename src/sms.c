@@ -575,7 +575,9 @@ static void fm_sync(struct karashi_sms *machine, uint64_t target) {
 	unsigned index;
 
 	if (target <= machine->fm_clock) return;
-	frames = (unsigned) ((target - machine->fm_clock) / KARASHI_YM2413_CLOCK_DIVIDER);
+	if (target - machine->fm_clock <= UINT32_MAX)
+		frames = (uint32_t) (target - machine->fm_clock) / KARASHI_YM2413_CLOCK_DIVIDER;
+	else frames = (unsigned) ((target - machine->fm_clock) / KARASHI_YM2413_CLOCK_DIVIDER);
 	if (!frames) return;
 	machine->fm_clock += (uint64_t) frames * KARASHI_YM2413_CLOCK_DIVIDER;
 	kept = frames;
@@ -599,8 +601,13 @@ static void psg_sync(struct karashi_sms *machine, uint64_t target) {
 	if (target <= machine->sound_clock) return;
 	elapsed = target - machine->sound_clock;
 	scaled = machine->audio_clock + elapsed * KARASHI_SEGA8_SAMPLE_RATE;
-	frames = (unsigned) (scaled / cpu_clock(machine));
-	machine->audio_clock = (uint32_t) (scaled % cpu_clock(machine));
+	if (scaled <= UINT32_MAX) {
+		frames = (uint32_t) scaled / cpu_clock(machine);
+		machine->audio_clock = (uint32_t) scaled % cpu_clock(machine);
+	} else {
+		frames = (unsigned) (scaled / cpu_clock(machine));
+		machine->audio_clock = (uint32_t) (scaled % cpu_clock(machine));
+	}
 	machine->sound_clock = target;
 	if (frames > KARASHI_SEGA8_AUDIO_CAPACITY - machine->audio_frames) {
 		frames = KARASHI_SEGA8_AUDIO_CAPACITY - machine->audio_frames;
