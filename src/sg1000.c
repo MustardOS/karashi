@@ -111,7 +111,7 @@ void karashi_sg1000_init(struct karashi_sg1000 *machine, const uint8_t *rom, siz
 }
 
 void karashi_sg1000_reset(struct karashi_sg1000 *machine) {
-	struct karashi_z80_bus bus;
+	struct karashi_z80_bus bus = {0};
 	const uint8_t *rom = machine->rom;
 	size_t rom_size = machine->rom_size;
 	bool sc3000 = machine->sc3000;

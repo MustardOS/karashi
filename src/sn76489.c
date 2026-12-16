@@ -61,6 +61,21 @@ static unsigned tone_period(const struct karashi_sn76489 *psg, unsigned channel)
 	return 16u << (psg->noise & 3);
 }
 
+#define RECIPROCAL(t) ((uint32_t) (0xffffffffu / (t) + 1u))
+
+static const uint32_t reciprocal[16] = {
+	0,              0,              RECIPROCAL(2),  RECIPROCAL(3),  RECIPROCAL(4),  RECIPROCAL(5),
+	RECIPROCAL(6),  RECIPROCAL(7),  RECIPROCAL(8),  RECIPROCAL(9),  RECIPROCAL(10), RECIPROCAL(11),
+	RECIPROCAL(12), RECIPROCAL(13), RECIPROCAL(14), RECIPROCAL(15),
+};
+
+static int divide_ticks(int value, unsigned ticks) {
+	if (ticks < 2 || ticks >= sizeof(reciprocal) / sizeof(reciprocal[0])) return value / (int) ticks;
+	uint32_t magnitude = (uint32_t) (value < 0 ? -value : value);
+	int quotient = (int) (((uint64_t) magnitude * reciprocal[ticks]) >> 32);
+	return value < 0 ? -quotient : quotient;
+}
+
 static unsigned high_ticks(struct karashi_sn76489 *psg, unsigned channel, unsigned ticks) {
 	unsigned period = tone_period(psg, channel);
 	uint8_t bit = (uint8_t) (1u << channel);
@@ -111,7 +126,7 @@ void karashi_sn76489_generate(struct karashi_sn76489 *psg, int16_t *stereo,
 			if (ticks) {
 				int high = (int) high_ticks(psg, channel, ticks);
 				int peak = amplitude[psg->volume[channel]];
-				if (peak) level = peak * (2 * high - (int) ticks) / (int) ticks;
+				if (peak) level = divide_ticks(peak * (2 * high - (int) ticks), ticks);
 			}
 			if (psg->stereo & (0x10 << channel)) left += level;
 			if (psg->stereo & (0x01 << channel)) right += level;

@@ -30,10 +30,20 @@ static void set_low(uint16_t *value, uint8_t byte) {
 }
 
 static uint8_t memory_read(struct karashi_z80 *cpu, uint16_t address) {
+	if ((uint16_t) (address - cpu->bus.ram_start) < cpu->bus.ram_read_size)
+		return ((const uint8_t *) cpu->bus.context)[cpu->bus.ram_offset + (address & cpu->bus.ram_mask)];
+	if (cpu->bus.paged) {
+		const uint8_t *page = ((const uint8_t *const *) ((const uint8_t *) cpu->bus.context + cpu->bus.pages_offset))[address >> 10];
+		if (page) return page[address & 0x3ff];
+	}
 	return cpu->bus.read ? cpu->bus.read(cpu->bus.context, address) : 0xff;
 }
 
 static void memory_write(struct karashi_z80 *cpu, uint16_t address, uint8_t value) {
+	if ((uint16_t) (address - cpu->bus.ram_start) < cpu->bus.ram_write_size) {
+		((uint8_t *) cpu->bus.context)[cpu->bus.ram_offset + (address & cpu->bus.ram_mask)] = value;
+		return;
+	}
 	if (cpu->bus.write) cpu->bus.write(cpu->bus.context, address, value);
 }
 

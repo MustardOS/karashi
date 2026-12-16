@@ -236,7 +236,10 @@ static void test_state(void) {
 	assert(karashi_state_reader_finished(&reader));
 	assert(restored.cart_ram[0x1000] == 0x42);
 	restored.cpu.bus.context = &restored;
-	for (frame = 0; frame < 5; frame++) karashi_sms_run_frame(&restored);
+	for (frame = 0; frame < 5; frame++) {
+		restored.skip_video = frame < 4;
+		karashi_sms_run_frame(&restored);
+	}
 	assert(restored.cpu.cycles == machine.cpu.cycles);
 	assert(restored.cpu.pc == machine.cpu.pc);
 	assert(memcmp(restored.ram, machine.ram, sizeof(machine.ram)) == 0);

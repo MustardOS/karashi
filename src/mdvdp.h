@@ -21,7 +21,6 @@
 typedef uint16_t (*karashi_mdvdp_dma_read_t)(void *context, uint32_t address);
 
 struct karashi_mdvdp {
-	uint8_t vram[KARASHI_MD_VRAM_SIZE];
 	uint16_t cram[KARASHI_MD_CRAM_SIZE];
 	uint16_t vsram[KARASHI_MD_VSRAM_SIZE];
 	uint8_t registers[24];
@@ -51,6 +50,7 @@ struct karashi_mdvdp {
 	bool dot_overflow;
 	karashi_mdvdp_dma_read_t dma_read;
 	void *dma_context;
+	uint8_t vram[KARASHI_MD_VRAM_SIZE];
 };
 
 void karashi_mdvdp_reset(struct karashi_mdvdp *vdp);

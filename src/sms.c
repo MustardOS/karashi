@@ -1,5 +1,6 @@
 #include "sms.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -99,6 +100,14 @@ static uint8_t rom_read(const struct karashi_sms *machine, uint16_t address) {
 	return offset < size ? data[offset] : 0xff;
 }
 
+static void map_pages(struct karashi_sms *machine) {
+	unsigned page;
+
+	for (page = 0; page < 48; page++) machine->read_pages[page] = machine->rom_map[page];
+	for (; page < 64; page++) machine->read_pages[page] = NULL;
+	if (machine->eeprom_enabled) machine->read_pages[0x8000 >> 10] = NULL;
+}
+
 static void map_rom(struct karashi_sms *machine) {
 	size_t size;
 	const uint8_t *data = slot_source(machine, &size);
@@ -113,6 +122,7 @@ static void map_rom(struct karashi_sms *machine) {
 		offset = cart_offset(machine, size, (uint16_t) (block << 10));
 		if (offset != SIZE_MAX && offset + BLOCK_SIZE <= size) machine->rom_map[block] = data + offset;
 	}
+	map_pages(machine);
 }
 
 static uint8_t *cart_ram(struct karashi_sms *machine, uint16_t address) {
@@ -145,6 +155,7 @@ static void memory_write(void *context, uint16_t address, uint8_t value) {
 			karashi_eeprom93_reset(&machine->eeprom);
 			machine->eeprom_enabled = false;
 		}
+		map_pages(machine);
 		value &= (uint8_t) ~(RAM_ENABLE | EEPROM_RESET);
 	}
 
@@ -469,7 +480,7 @@ void karashi_sms_set_region(struct karashi_sms *machine, bool japanese, bool pal
 }
 
 void karashi_sms_reset(struct karashi_sms *machine) {
-	struct karashi_z80_bus bus;
+	struct karashi_z80_bus bus = {0};
 
 	memset(machine->ram, 0, sizeof(machine->ram));
 	memset(machine->controller, 0, sizeof(machine->controller));
@@ -506,6 +517,13 @@ void karashi_sms_reset(struct karashi_sms *machine) {
 	bus.write = memory_write;
 	bus.io_read = io_read;
 	bus.io_write = io_write;
+	bus.paged = true;
+	bus.pages_offset = offsetof(struct karashi_sms, read_pages);
+	bus.ram_offset = offsetof(struct karashi_sms, ram);
+	bus.ram_start = 0xc000;
+	bus.ram_mask = KARASHI_SMS_RAM_SIZE - 1;
+	bus.ram_read_size = 0x4000;
+	bus.ram_write_size = 0x3ffc;
 	karashi_z80_init(&machine->cpu, &bus);
 	if (!machine->bios) {
 		machine->cpu.sp = BIOS_STACK;
@@ -636,6 +654,8 @@ void karashi_sms_run_frame(struct karashi_sms *machine) {
 	uint64_t target = machine->cpu.cycles;
 	unsigned line;
 
+	const bool skip_pixels = machine->skip_video && machine->device[0] != KARASHI_SMS_DEVICE_PHASER
+	                         && machine->device[1] != KARASHI_SMS_DEVICE_PHASER;
 	if (!machine->game_gear && machine->pause && !machine->pause_seen) karashi_z80_nmi(&machine->cpu);
 	machine->pause_seen = machine->pause;
 
@@ -646,7 +666,8 @@ void karashi_sms_run_frame(struct karashi_sms *machine) {
 		machine->line_start = target;
 		karashi_smsvdp_begin_line(
 			&machine->vdp, line,
-			line < KARASHI_SMSVDP_MAX_HEIGHT ? machine->video + line * KARASHI_SMSVDP_WIDTH : NULL
+			line < KARASHI_SMSVDP_MAX_HEIGHT && !(skip_pixels && (machine->vdp.tms.registers[0] & 0x04))
+			    ? machine->video + line * KARASHI_SMSVDP_WIDTH : NULL
 		);
 
 		machine->line = line;

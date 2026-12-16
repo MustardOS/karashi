@@ -152,6 +152,8 @@ static void test_sprites(void) {
 	assert(!(vdp.tms.status & 0x60));
 
 	place_sprite(&vdp, 1, 9, 24, 2);
+	karashi_smsvdp_begin_line(&vdp, 10, NULL);
+	assert(karashi_smsvdp_read_status(&vdp) & 0x20);
 	karashi_smsvdp_begin_line(&vdp, 10, row);
 	assert(vdp.tms.status & 0x20);
 	assert((karashi_smsvdp_read_status(&vdp) & 0xe0) == 0x20);
@@ -159,6 +161,8 @@ static void test_sprites(void) {
 
 	for (sprite = 0; sprite < 9; sprite++) place_sprite(&vdp, sprite, 99, (uint8_t) (sprite * 16), 2);
 	place_sprite(&vdp, 9, 0xd0, 0, 0);
+	karashi_smsvdp_begin_line(&vdp, 100, NULL);
+	assert(karashi_smsvdp_read_status(&vdp) & 0x40);
 	karashi_smsvdp_begin_line(&vdp, 100, row);
 	assert(vdp.tms.status & 0x40);
 	assert(row[7 * 16] == KARASHI_PIXEL(0x00, 0x00, 0xff));

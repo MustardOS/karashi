@@ -746,10 +746,13 @@ void retro_run(void) {
 		karashi_sms_set_controller(&sms, 1, read_pad(1));
 		read_sms_devices();
 		karashi_sms_set_pause(&sms, pressed(0, RETRO_DEVICE_ID_JOYPAD_START));
+		int av_flags = RETRO_AV_ENABLE_VIDEO;
+		sms.skip_video = environment_cb && environment_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_flags)
+		                 && !(av_flags & RETRO_AV_ENABLE_VIDEO);
 		karashi_sms_run_frame(&sms);
 		if (content_system == KARASHI_SYSTEM_GAME_GEAR) {
 			video_cb(
-				sms.video + KARASHI_GG_TOP * KARASHI_WIDTH + KARASHI_GG_LEFT, KARASHI_GG_WIDTH, KARASHI_GG_HEIGHT,
+				sms.skip_video ? NULL : sms.video + KARASHI_GG_TOP * KARASHI_WIDTH + KARASHI_GG_LEFT, KARASHI_GG_WIDTH, KARASHI_GG_HEIGHT,
 				KARASHI_WIDTH * sizeof(sms.video[0])
 			);
 		} else {
@@ -759,7 +762,7 @@ void retro_run(void) {
 				retro_get_system_av_info(&info);
 				if (environment_cb) environment_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &info.geometry);
 			}
-			video_cb(sms.video, KARASHI_WIDTH, video_height, KARASHI_WIDTH * sizeof(sms.video[0]));
+			video_cb(sms.skip_video ? NULL : sms.video, KARASHI_WIDTH, video_height, KARASHI_WIDTH * sizeof(sms.video[0]));
 		}
 		audio_batch_cb(sms.audio, sms.audio_frames);
 		return;

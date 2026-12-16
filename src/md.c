@@ -1,5 +1,6 @@
 #include "md.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #define M68K_REFRESH_PERIOD 128u
@@ -986,7 +987,7 @@ void karashi_md_set_pad(struct karashi_md *machine, unsigned port, enum karashi_
 
 void karashi_md_reset(struct karashi_md *machine) {
 	struct karashi_m68k_bus main_bus;
-	struct karashi_z80_bus sound_bus;
+	struct karashi_z80_bus sound_bus = {0};
 	enum karashi_md_region region = (enum karashi_md_region) machine->region;
 
 	if (region == KARASHI_MD_REGION_AUTO) region = header_region(machine);
@@ -1047,6 +1048,10 @@ void karashi_md_reset(struct karashi_md *machine) {
 	sound_bus.write = z80_write;
 	sound_bus.io_read = z80_io_read;
 	sound_bus.io_write = z80_io_write;
+	sound_bus.ram_offset = offsetof(struct karashi_md, z80_ram);
+	sound_bus.ram_mask = KARASHI_MD_Z80_RAM_SIZE - 1;
+	sound_bus.ram_read_size = 0x4000;
+	sound_bus.ram_write_size = 0x4000;
 	karashi_z80_init(&machine->z80, &sound_bus);
 	machine->vdp.dma_read = dma_read;
 	machine->vdp.dma_context = machine;

@@ -82,17 +82,12 @@ enum karashi_md_sram_mode {
 struct karashi_md {
 	struct karashi_m68k cpu;
 	struct karashi_z80 z80;
-	struct karashi_mdvdp vdp;
 	struct karashi_sn76489 psg;
 	struct karashi_ym2612 ym;
 	struct karashi_eeprom eeprom;
 	struct karashi_spi_eeprom spi_eeprom;
 	const uint8_t *rom;
 	size_t rom_size;
-	uint8_t work_ram[KARASHI_MD_WORK_RAM_SIZE];
-	uint8_t z80_ram[KARASHI_MD_Z80_RAM_SIZE];
-	struct karashi_paprium paprium;
-	uint8_t sram[KARASHI_MD_SRAM_SIZE];
 	uint16_t controller[KARASHI_MD_CONTROLLER_PORTS];
 	uint8_t pad_type[KARASHI_MD_CONTROLLER_PORTS];
 	uint8_t pad_phase[KARASHI_MD_CONTROLLER_PORTS];
@@ -143,6 +138,11 @@ struct karashi_md {
 	size_t tmss_size;
 	uint8_t tmss_key[4];
 	uint8_t backdrop[KARASHI_MD_WIDTH];
+	struct karashi_mdvdp vdp;
+	uint8_t work_ram[KARASHI_MD_WORK_RAM_SIZE];
+	uint8_t z80_ram[KARASHI_MD_Z80_RAM_SIZE];
+	uint8_t sram[KARASHI_MD_SRAM_SIZE];
+	struct karashi_paprium paprium;
 	struct karashi_mars mars;
 	karashi_pixel video[KARASHI_MD_WIDTH * KARASHI_MD_MAX_HEIGHT];
 	int16_t audio[KARASHI_MD_AUDIO_CAPACITY * 2];

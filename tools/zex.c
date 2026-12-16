@@ -7,7 +7,7 @@ static void wr(void *c, uint16_t a, uint8_t v) { (void) c; memory[a] = v; }
 static uint8_t ird(void *c, uint16_t p) { (void) c; (void) p; return 0xff; }
 static void iwr(void *c, uint16_t p, uint8_t v) { (void) c; (void) p; (void) v; }
 int main(int argc, char **argv) {
-	struct karashi_z80 cpu; struct karashi_z80_bus bus = {NULL, rd, wr, ird, iwr};
+	struct karashi_z80 cpu; struct karashi_z80_bus bus = {.read = rd, .write = wr, .io_read = ird, .io_write = iwr};
 	FILE *file = fopen(argv[1], "rb");
 	(void) argc;
 	if (!file || !fread(memory + 0x100, 1, 0xff00, file)) return 1;

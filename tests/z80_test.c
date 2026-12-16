@@ -45,7 +45,7 @@ static void write_port(void *context, uint16_t port, uint8_t value) {
 }
 
 static void initialise(struct karashi_z80 *cpu, struct fixture *fixture) {
-	struct karashi_z80_bus bus;
+	struct karashi_z80_bus bus = {0};
 
 	memset(fixture, 0, sizeof(*fixture));
 	bus.context = fixture;

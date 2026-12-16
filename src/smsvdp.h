@@ -20,7 +20,6 @@ struct karashi_smsvdp_row {
 
 struct karashi_smsvdp {
 	struct karashi_tms9918 tms;
-	struct karashi_smsvdp_row rows[512 * 8];
 	karashi_pixel colors[32];
 	uint16_t cram[32];
 	uint8_t extended[3];
@@ -34,6 +33,7 @@ struct karashi_smsvdp {
 	bool line_pending;
 	bool game_gear;
 	bool pal;
+	struct karashi_smsvdp_row rows[512 * 8];
 };
 
 void karashi_smsvdp_reset(struct karashi_smsvdp *vdp, bool game_gear, bool pal);

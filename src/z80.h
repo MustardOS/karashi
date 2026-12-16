@@ -4,6 +4,7 @@
 #include "state.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef uint8_t (*karashi_z80_read_t)(void *context, uint16_t address);
@@ -17,6 +18,13 @@ struct karashi_z80_bus {
 	karashi_z80_write_t write;
 	karashi_z80_io_read_t io_read;
 	karashi_z80_io_write_t io_write;
+	size_t pages_offset;
+	size_t ram_offset;
+	bool paged;
+	uint16_t ram_start;
+	uint16_t ram_mask;
+	uint32_t ram_read_size;
+	uint32_t ram_write_size;
 };
 
 struct karashi_z80 {

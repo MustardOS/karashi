@@ -247,7 +247,7 @@ static void sprite_line(struct karashi_smsvdp *vdp, unsigned line, uint8_t *indi
 					continue;
 				}
 				occupied[x] = true;
-				if (!(indices[x] & PRIORITY)) indices[x] = (uint8_t) (16 | value);
+				if (indices && !(indices[x] & PRIORITY)) indices[x] = (uint8_t) (16 | value);
 			}
 		}
 	}
@@ -259,6 +259,11 @@ static void mode4_line(struct karashi_smsvdp *vdp, unsigned line, karashi_pixel 
 	uint8_t indices[KARASHI_SMSVDP_WIDTH];
 	unsigned x;
 
+	if (!row) {
+		/* Sprite evaluation still sets the collision and overflow status bits. */
+		if (registers[1] & 0x40) sprite_line(vdp, line, NULL);
+		return;
+	}
 	if (registers[1] & 0x40) {
 		background_line(vdp, line, indices);
 		sprite_line(vdp, line, indices);

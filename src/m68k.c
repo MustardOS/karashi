@@ -98,13 +98,17 @@ static uint16_t read16(struct karashi_m68k *cpu, uint32_t address) {
 	return read16_access(cpu, address, false);
 }
 
+__attribute__((noinline)) static uint16_t read16_instruction_bus(struct karashi_m68k *cpu, uint32_t address) {
+	cpu->bus_events++;
+	if (cpu->bus.read16) return cpu->bus.read16(cpu->bus.context, address);
+	return (uint16_t) ((uint16_t) read8(cpu, address) << 8 | read8(cpu, address + 1));
+}
+
 static uint16_t read16_instruction_aligned(struct karashi_m68k *cpu, uint32_t address) {
 	const uint8_t *page = cpu->bus.read_map[address >> 16];
 
 	if (page) return (uint16_t) ((uint16_t) page[address & 0xffff] << 8 | page[(address & 0xffff) + 1]);
-	cpu->bus_events++;
-	if (cpu->bus.read16) return cpu->bus.read16(cpu->bus.context, address);
-	return (uint16_t) ((uint16_t) read8(cpu, address) << 8 | read8(cpu, address + 1));
+	return read16_instruction_bus(cpu, address);
 }
 
 static uint32_t read32(struct karashi_m68k *cpu, uint32_t address) {
@@ -141,7 +145,7 @@ static void write32(struct karashi_m68k *cpu, uint32_t address, uint32_t value) 
 	write16(cpu, address + 2, (uint16_t) value);
 }
 
-static void fill_prefetch(struct karashi_m68k *cpu) {
+__attribute__((noinline, cold)) static void fill_prefetch(struct karashi_m68k *cpu) {
 	if (cpu->fault != KARASHI_M68K_FAULT_NONE) return;
 	if (cpu->prefetch_count && cpu->prefetch_address != cpu->pc) cpu->prefetch_count = 0;
 	if (!cpu->prefetch_count) cpu->prefetch_address = cpu->pc;

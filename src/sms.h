@@ -43,15 +43,13 @@ enum karashi_sms_mapper {
 
 struct karashi_sms {
 	struct karashi_z80 cpu;
-	struct karashi_smsvdp vdp;
 	struct karashi_sn76489 psg;
 	const uint8_t *rom;
 	size_t rom_size;
 	const uint8_t *bios;
 	size_t bios_size;
 	const uint8_t *rom_map[KARASHI_SMS_ROM_BLOCKS];
-	uint8_t ram[KARASHI_SMS_RAM_SIZE];
-	uint8_t cart_ram[KARASHI_SMS_CART_RAM_SIZE];
+	const uint8_t *read_pages[64];
 	uint8_t pages[3];
 	uint8_t ram_control;
 	uint8_t memory_control;
@@ -95,6 +93,10 @@ struct karashi_sms {
 	uint32_t audio_clock;
 	unsigned audio_frames;
 	unsigned fm_frames;
+	bool skip_video;
+	uint8_t ram[KARASHI_SMS_RAM_SIZE];
+	struct karashi_smsvdp vdp;
+	uint8_t cart_ram[KARASHI_SMS_CART_RAM_SIZE];
 	karashi_pixel video[KARASHI_SMSVDP_WIDTH * KARASHI_SMSVDP_MAX_HEIGHT];
 	int16_t audio[KARASHI_SEGA8_AUDIO_CAPACITY * 2];
 	int32_t fm_audio[KARASHI_SEGA8_AUDIO_CAPACITY];
