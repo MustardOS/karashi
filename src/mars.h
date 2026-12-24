@@ -42,7 +42,8 @@ struct karashi_mars {
 	uint8_t frame[2][KARASHI_MARS_FRAME_SIZE];
 	uint16_t palette[256];
 	karashi_pixel colours[256];
-	uint16_t comm[8];
+	_Alignas(4) uint16_t comm[8];
+	_Alignas(4) uint16_t status[2];
 	uint16_t fifo[KARASHI_MARS_FIFO_SIZE];
 	uint16_t adapter;
 	uint16_t interrupt_control;

@@ -1259,9 +1259,12 @@ void karashi_sh2_wait(struct karashi_sh2 *cpu, uint64_t target) {
 void karashi_sh2_forget_loops(struct karashi_sh2 *cpu) {
 	cpu->polling = false;
 	cpu->poll_pc = 1;
+	cpu->storing = KARASHI_SH2_STORING_ROUNDS;
 	cpu->delay_loop_pc = 1;
 	cpu->timer_limit = timer_limit(cpu);
 }
+
+#define BUSY_ROUNDS 64
 
 static bool delay_loop(struct karashi_sh2 *cpu, uint32_t target, uint32_t branch_pc) {
 	uint16_t branch = read16(cpu, branch_pc);
@@ -1290,10 +1293,26 @@ static bool delay_loop(struct karashi_sh2 *cpu, uint32_t target, uint32_t branch
 	return true;
 }
 
+static void remember_loop(struct karashi_sh2 *cpu, uint32_t target, uint32_t status, uint32_t rounds) {
+	cpu->poll_pc = target;
+	cpu->poll_sr = status;
+	cpu->poll_stores = cpu->stores;
+	cpu->storing = rounds;
+	memcpy(cpu->poll_regs, cpu->r, sizeof(cpu->poll_regs));
+}
+
+static void rest_storing(struct karashi_sh2 *cpu) {
+	struct karashi_sh2_watch watch;
+
+	cpu->polling = karashi_sh2_watch_loop(cpu, &watch);
+	if (cpu->polling) cpu->storing = 1;
+	else remember_loop(cpu, cpu->pc, cpu->sr, BUSY_ROUNDS);
+}
+
 static void back_edge(struct karashi_sh2 *cpu, uint32_t target, uint32_t branch_pc) {
 	if (cpu->poll_pc == target) {
-		if (cpu->stores == cpu->poll_stores && cpu->sr == cpu->poll_sr
-		    && !memcmp(cpu->r, cpu->poll_regs, sizeof(cpu->r))) {
+		bool same = cpu->sr == cpu->poll_sr && !memcmp(cpu->r, cpu->poll_regs, sizeof(cpu->r));
+		if (same && cpu->stores == cpu->poll_stores) {
 			cpu->polling = true;
 		} else if (cpu->delay_loop_pc == target || delay_loop(cpu, target, branch_pc)) {
 			uint32_t remaining = cpu->r[cpu->delay_loop_reg];
@@ -1304,12 +1323,18 @@ static void back_edge(struct karashi_sh2 *cpu, uint32_t target, uint32_t branch_
 				cpu->r[cpu->delay_loop_reg] -= (uint32_t) skip;
 				karashi_sh2_wait(cpu, cpu->cycles + skip * cpu->delay_loop_cost);
 			}
+		} else if (cpu->stores != cpu->poll_stores) {
+			if (--cpu->storing) {
+				remember_loop(cpu, target, cpu->sr, cpu->storing);
+				return;
+			}
+			if (same) {
+				rest_storing(cpu);
+				return;
+			}
 		}
 	}
-	cpu->poll_pc = target;
-	cpu->poll_sr = cpu->sr;
-	cpu->poll_stores = cpu->stores;
-	memcpy(cpu->poll_regs, cpu->r, sizeof(cpu->r));
+	remember_loop(cpu, target, cpu->sr, KARASHI_SH2_STORING_ROUNDS);
 }
 
 void karashi_sh2_skip_idle(struct karashi_sh2 *cpu, uint64_t target) {
@@ -1866,11 +1891,24 @@ back:
 			back_edge(cpu, pc, opcode);
 			return true;
 		}
+		if (cpu->stores != cpu->poll_stores) {
+			if (--cpu->storing) {
+				remember_loop(cpu, pc, value, cpu->storing);
+				goto again;
+			}
+			if (value == cpu->poll_sr && same_registers(r, cpu->poll_regs)) {
+				cpu->pc = pc;
+				cpu->sr = value;
+				rest_storing(cpu);
+				cpu->sr &= ~SH2_T;
+				if (cpu->polling) goto leave;
+				goto again;
+			}
+		}
 	}
-	cpu->poll_pc = pc;
-	cpu->poll_sr = value;
-	cpu->poll_stores = cpu->stores;
-	memcpy(cpu->poll_regs, r, sizeof(cpu->poll_regs));
+	remember_loop(cpu, pc, value, KARASHI_SH2_STORING_ROUNDS);
+
+again:
 	if (UNLIKELY(left <= 0)) goto expired;
 	FETCH();
 	DISPATCH(normal);
@@ -2028,12 +2066,29 @@ bool karashi_sh2_watch_changed(const struct karashi_sh2_watch *watch) {
 	       || *watch->word[3] != watch->seen[3];
 }
 
-static bool watch_read(
-	const struct karashi_sh2 *cpu, struct karashi_sh2_watch *watch, unsigned *count, uint32_t address, unsigned size, uint32_t *value
+#define TRACE_ROUNDS 8
+
+struct trace {
+	struct karashi_sh2_watch *watch;
+	uint32_t r[16];
+	uint32_t loose[16];
+	uint32_t t;
+	uint32_t pr;
+	bool unsure;
+	unsigned count;
+};
+
+static uint32_t swap_bytes(uint32_t value) {
+	return (value & 0xffff0000) | (value << 8 & 0xff00) | (value >> 8 & 0xff);
+}
+
+static bool trace_value(
+	const struct karashi_sh2 *cpu, struct trace *trace, uint32_t address, unsigned size, uint32_t *value, uint32_t *loose
 ) {
 	const struct karashi_sh2_area *area = cpu->area + (address >> 24);
 	const uint8_t *data;
 	const uint32_t *word;
+	uint16_t unsteady = 0;
 	unsigned index;
 
 	if (address & (size - 1)) return false;
@@ -2042,40 +2097,81 @@ static bool watch_read(
 		if (size == 1) *value = (uint32_t) (int32_t) (int8_t) *data;
 		else if (size == 2) *value = (uint32_t) (int32_t) (int16_t) (data[0] << 8 | data[1]);
 		else *value = (uint32_t) data[0] << 24 | (uint32_t) data[1] << 16 | (uint32_t) data[2] << 8 | data[3];
+	} else if (address >= 0xffffff40 && address < 0xffffff80 && size > 1) {
+		uint32_t private = cpu->break_control[address >> 2 & 15];
+		data = (const uint8_t *) &cpu->break_control[address >> 2 & 15];
+		*value = size == 4 ? private : (uint32_t) (int32_t) (int16_t) (private >> (address & 2 ? 0 : 16));
 	} else {
-		uint16_t part;
-		if (size == 4 || address >> 29 > 1 || !cpu->bus.steady) return false;
-		data = cpu->bus.steady(cpu->bus.context, external(address) & ~1u);
-		if (!data) return false;
-		memcpy(&part, data, sizeof(part));
-		*value = size == 2 ? (uint32_t) (int32_t) (int16_t) part
-		                   : (uint32_t) (int32_t) (int8_t) (address & 1 ? part : part >> 8);
+		uint16_t part[2] = {0, 0};
+		if (address >> 29 > 1 || !cpu->bus.steady) return false;
+		data = cpu->bus.steady(cpu->bus.context, external(address) & ~1u, &unsteady);
+		if (!data || (size == 4 && unsteady)) return false;
+		memcpy(part, data, size == 4 ? 4 : 2);
+		if (size == 1) {
+			*value = (uint32_t) (int32_t) (int8_t) (address & 1 ? part[0] : part[0] >> 8);
+			unsteady = address & 1 ? unsteady & 0xff : unsteady >> 8;
+		} else if (size == 2) *value = (uint32_t) (int32_t) (int16_t) part[0];
+		else *value = (uint32_t) part[0] << 16 | part[1];
 	}
+	*value &= ~(uint32_t) unsteady;
+	*loose = unsteady;
+	if (area->base && area->store == KARASHI_SH2_STORE_NONE) return true;
 	word = (const uint32_t *) ((uintptr_t) data & ~(uintptr_t) 3);
-	for (index = 0; index < *count; index++) {
-		if (watch->word[index] == word) return true;
+	for (index = 0; index < trace->count; index++) {
+		if (trace->watch->word[index] == word) return true;
 	}
-	if (*count == KARASHI_SH2_WATCHES) return false;
-	watch->word[*count] = word;
-	watch->seen[(*count)++] = *word;
+	if (trace->count == KARASHI_SH2_WATCHES) return false;
+	trace->watch->word[trace->count] = word;
+	trace->watch->seen[trace->count++] = *word;
 	return true;
 }
 
-bool karashi_sh2_watch_loop(const struct karashi_sh2 *cpu, struct karashi_sh2_watch *watch) {
-	const struct karashi_sh2_area *area = cpu->area + (cpu->pc >> 24);
+static bool trace_read(const struct karashi_sh2 *cpu, struct trace *trace, uint32_t address, unsigned size, unsigned to) {
+	return trace_value(cpu, trace, address, size, &trace->r[to], &trace->loose[to]);
+}
+
+static bool trace_write(const struct karashi_sh2 *cpu, struct trace *trace, uint32_t address, unsigned size, uint32_t value) {
+	const struct karashi_sh2_area *area = cpu->area + (address >> 24);
+	uint32_t present;
+	uint32_t loose;
+
+	return area->base && area->store == KARASHI_SH2_STORE_PLAIN && trace_value(cpu, trace, address, size, &present, &loose)
+	       && !((present ^ value) & (0xffffffffu >> (32 - size * 8)));
+}
+
+static void trace_bits(struct trace *trace, uint32_t set, uint32_t loose) {
+	trace->t = !set;
+	trace->unsure = !set && loose;
+}
+
+static void trace_equal(struct trace *trace, uint32_t difference, uint32_t loose) {
+	trace->t = !(difference & ~loose);
+	trace->unsure = trace->t && loose;
+}
+
+static unsigned shift_size(uint32_t opcode) {
+	switch (opcode & 0xfe) {
+		case 0x00: return 1;
+		case 0x08: return 2;
+		case 0x18: return 8;
+		case 0x28: return 16;
+		default: return 0;
+	}
+}
+
+static bool trace_loop(const struct karashi_sh2 *cpu, struct trace *trace) {
 	const uint32_t head = cpu->pc;
-	uint32_t r[16];
+	uint32_t *const r = trace->r;
+	uint32_t *const loose = trace->loose;
 	uint32_t pc = head;
-	uint32_t t = cpu->sr & SH2_T;
-	unsigned count = 0;
-	unsigned steps;
 	uint32_t resume = 0;
+	unsigned steps;
 	bool slot = false;
 
-	if (!area->base || (pc & 1) || cpu->delay_pending) return false;
-	memcpy(r, cpu->r, sizeof(r));
-	watch->loop = 0;
-	for (steps = 0; steps < 16; steps++) {
+	trace->watch->loop = 0;
+	for (steps = 0; steps < KARASHI_SH2_QUANTUM; steps++) {
+		const struct karashi_sh2_area *area = cpu->area + (pc >> 24);
+		if (!area->base || pc & 1) return false;
 		const uint8_t *code = area->base + (pc & area->mask);
 		uint32_t opcode = (uint32_t) (code[0] << 8 | code[1]);
 		unsigned n = opcode >> 8 & 15;
@@ -2083,98 +2179,215 @@ bool karashi_sh2_watch_loop(const struct karashi_sh2 *cpu, struct karashi_sh2_wa
 		unsigned d = opcode & 15;
 		uint32_t near = pc + 4 + (uint32_t) (sign8(opcode) * 2);
 		uint32_t code_base = slot ? resume + 2 : pc + 4;
-		bool ends = slot;
+		uint32_t both = loose[n] | loose[m];
+		uint32_t shared = (r[n] & loose[m]) | (r[m] & loose[n]) | (loose[n] & loose[m]);
 		bool jumps = false;
-		if ((pc ^ head) >> 24) return false;
-		watch->loop++;
+		trace->watch->loop++;
 		switch (opcode >> 12) {
 			case 0:
-				if (opcode != 0x0009) return false;
+				if (opcode == 0x0009) break;
+				if ((opcode & 0xff) == 0x12) {
+					r[n] = cpu->gbr;
+					loose[n] = 0;
+					break;
+				}
+				if (slot) return false;
+				if (opcode == 0x000b) resume = trace->pr;
+				else if ((opcode & 0xdf) == 0x03 && !loose[n]) {
+					resume = pc + 4 + r[n];
+					if ((opcode & 0xff) == 0x03) trace->pr = pc + 4;
+				} else return false;
+				trace->watch->loop++;
+				jumps = true;
 				break;
 			case 2:
-				if (d == 8) t = !(r[n] & r[m]);
-				else if (d == 9) r[n] &= r[m];
-				else return false;
+				if (d == 8) trace_bits(trace, r[n] & r[m], shared);
+				else if (d == 9) {
+					r[n] &= r[m];
+					loose[n] = shared;
+				} else if (d == 10) {
+					r[n] = (r[n] ^ r[m]) & ~both;
+					loose[n] = both;
+				} else if (d == 11) {
+					r[n] |= r[m];
+					loose[n] = both & ~r[n];
+				} else if (d >= 4 && d <= 6) {
+					uint32_t address = r[n] - (1u << (d & 3));
+					if (both || !trace_write(cpu, trace, address, 1u << (d & 3), r[m])) return false;
+					r[n] = address;
+				} else return false;
 				break;
 			case 3:
-				if (d == 0) t = r[n] == r[m];
-				else if (d == 2) t = r[n] >= r[m];
-				else if (d == 3) t = (int32_t) r[n] >= (int32_t) r[m];
-				else if (d == 6) t = r[n] > r[m];
-				else if (d == 7) t = (int32_t) r[n] > (int32_t) r[m];
-				else return false;
+				if (d == 0) trace_equal(trace, r[n] ^ r[m], both);
+				else {
+					if (both) return false;
+					if (d == 8 || d == 12) {
+						r[n] = d == 8 ? r[n] - r[m] : r[n] + r[m];
+						break;
+					}
+					if (d == 2) trace->t = r[n] >= r[m];
+					else if (d == 3) trace->t = (int32_t) r[n] >= (int32_t) r[m];
+					else if (d == 6) trace->t = r[n] > r[m];
+					else if (d == 7) trace->t = (int32_t) r[n] > (int32_t) r[m];
+					else return false;
+					trace->unsure = false;
+				}
 				break;
 			case 4:
-				if ((opcode & 0xff) == 0x11) t = (int32_t) r[n] >= 0;
-				else if ((opcode & 0xff) == 0x15) t = (int32_t) r[n] > 0;
+				if ((opcode & 0xdf) == 0x0b) {
+					if (slot || loose[n]) return false;
+					if ((opcode & 0xff) == 0x0b) trace->pr = pc + 4;
+					resume = r[n];
+					trace->watch->loop++;
+					jumps = true;
+					break;
+				}
+				if ((opcode & 0xff) == 0x22) {
+					if (loose[n] || !trace_write(cpu, trace, r[n] - 4, 4, trace->pr)) return false;
+					r[n] -= 4;
+					break;
+				}
+				if ((opcode & 0xff) == 0x26) {
+					uint32_t unsteady;
+					if (loose[n] || !trace_value(cpu, trace, r[n], 4, &trace->pr, &unsteady)) return false;
+					r[n] += 4;
+					break;
+				}
+				if (shift_size(opcode)) {
+					unsigned shift = shift_size(opcode);
+					if (shift == 1) {
+						uint32_t out = opcode & 1 ? 1u : 0x80000000u;
+						trace->t = (r[n] & out) != 0;
+						trace->unsure = (loose[n] & out) != 0;
+					}
+					r[n] = opcode & 1 ? r[n] >> shift : r[n] << shift;
+					loose[n] = opcode & 1 ? loose[n] >> shift : loose[n] << shift;
+					break;
+				}
+				if ((opcode & 0xff) == 0x11) trace->t = (int32_t) r[n] >= 0;
+				else if ((opcode & 0xff) == 0x15 && !loose[n]) trace->t = (int32_t) r[n] > 0;
 				else return false;
+				trace->unsure = loose[n] >> 31;
 				break;
 			case 5:
-				if (!watch_read(cpu, watch, &count, r[m] + d * 4, 4, &r[n])) return false;
+				if (loose[m] || !trace_read(cpu, trace, r[m] + d * 4, 4, n)) return false;
 				break;
 			case 6:
 				if (d <= 2) {
-					if (!watch_read(cpu, watch, &count, r[m], 1u << d, &r[n])) return false;
-				} else if (d == 3) r[n] = r[m];
-				else if (d == 12) r[n] = r[m] & 0xff;
-				else if (d == 13) r[n] = r[m] & 0xffff;
-				else if (d == 14) r[n] = (uint32_t) (int32_t) (int8_t) r[m];
-				else if (d == 15) r[n] = (uint32_t) (int32_t) (int16_t) r[m];
-				else return false;
+					if (loose[m] || !trace_read(cpu, trace, r[m], 1u << d, n)) return false;
+				} else if (d >= 4 && d <= 6) {
+					uint32_t address = r[m];
+					if (loose[m]) return false;
+					r[m] += 1u << (d & 3);
+					if (!trace_read(cpu, trace, address, 1u << (d & 3), n)) return false;
+				} else if (d == 3) {
+					r[n] = r[m];
+					loose[n] = loose[m];
+				} else if (d == 8) {
+					r[n] = swap_bytes(r[m]);
+					loose[n] = swap_bytes(loose[m]);
+				} else if (d == 12) {
+					r[n] = r[m] & 0xff;
+					loose[n] = loose[m] & 0xff;
+				} else if (d == 13) {
+					r[n] = r[m] & 0xffff;
+					loose[n] = loose[m] & 0xffff;
+				} else if (d == 14) {
+					r[n] = (uint32_t) (int32_t) (int8_t) r[m];
+					loose[n] = (uint32_t) (int32_t) (int8_t) loose[m];
+				} else if (d == 15) {
+					r[n] = (uint32_t) (int32_t) (int16_t) r[m];
+					loose[n] = (uint32_t) (int32_t) (int16_t) loose[m];
+				} else return false;
+				break;
+			case 7:
+				if (loose[n]) return false;
+				r[n] += (uint32_t) sign8(opcode);
 				break;
 			case 8:
 				if (n == 4 || n == 5) {
-					if (!watch_read(cpu, watch, &count, r[m] + (d << (n - 4)), 1u << (n - 4), &r[0])) return false;
-				} else if (n == 8) t = r[0] == (uint32_t) sign8(opcode);
-				else if (slot) return false;
+					if (loose[m] || !trace_read(cpu, trace, r[m] + (d << (n - 4)), 1u << (n - 4), 0)) return false;
+				} else if (n == 8) trace_equal(trace, r[0] ^ (uint32_t) sign8(opcode), loose[0]);
+				else if (slot || trace->unsure) return false;
 				else if (n == 9 || n == 11) {
-					if (t == (n == 9)) {
-						watch->loop += 2;
-						resume = near;
-						jumps = ends = true;
+					if (trace->t == (n == 9)) {
+						trace->watch->loop += 2;
+						pc = near - 2;
 					}
 				} else if (n == 13 || n == 15) {
-					if (t == (n == 13)) {
-						watch->loop++;
+					if (trace->t == (n == 13)) {
+						trace->watch->loop++;
 						resume = near;
 						jumps = true;
 					}
 				} else return false;
 				break;
 			case 9:
-				if (!watch_read(cpu, watch, &count, code_base + (opcode & 0xff) * 2, 2, &r[n])) return false;
+				if (!trace_read(cpu, trace, code_base + (opcode & 0xff) * 2, 2, n)) return false;
 				break;
 			case 10:
+			case 11:
 				if (slot) return false;
-				watch->loop++;
+				if (opcode >> 12 == 11) trace->pr = pc + 4;
+				trace->watch->loop++;
 				resume = pc + 4 + (uint32_t) (sign12(opcode) * 2);
 				jumps = true;
 				break;
 			case 12:
 				if (n >= 4 && n <= 6) {
-					if (!watch_read(cpu, watch, &count, cpu->gbr + ((opcode & 0xff) << (n - 4)), 1u << (n - 4), &r[0])) return false;
-				} else if (n == 8) t = !(r[0] & (opcode & 0xff));
-				else if (n == 9) r[0] &= opcode & 0xff;
-				else return false;
+					if (!trace_read(cpu, trace, cpu->gbr + ((opcode & 0xff) << (n - 4)), 1u << (n - 4), 0)) return false;
+				} else if (n == 8) trace_bits(trace, r[0] & (opcode & 0xff), loose[0] & (opcode & 0xff));
+				else if (n == 9) {
+					r[0] &= opcode & 0xff;
+					loose[0] &= opcode & 0xff;
+				} else if (n == 10) r[0] ^= opcode & 0xff & ~loose[0];
+				else if (n == 11) {
+					r[0] |= opcode & 0xff;
+					loose[0] &= ~(opcode & 0xff);
+				} else return false;
 				break;
 			case 13:
-				if (!watch_read(cpu, watch, &count, (code_base & ~3u) + (opcode & 0xff) * 4, 4, &r[n])) return false;
+				if (!trace_read(cpu, trace, (code_base & ~3u) + (opcode & 0xff) * 4, 4, n)) return false;
 				break;
-			case 14: r[n] = (uint32_t) sign8(opcode); break;
+			case 14:
+				r[n] = (uint32_t) sign8(opcode);
+				loose[n] = 0;
+				break;
 			default: return false;
 		}
-		pc += 2;
-		slot = jumps && !ends;
-		if (ends) {
-			if (resume != head) return false;
-			while (count < KARASHI_SH2_WATCHES) {
-				watch->word[count] = &steady_zero;
-				watch->seen[count++] = 0;
-			}
-			return watch->loop <= KARASHI_SH2_QUANTUM;
-		}
+		pc = slot ? resume : pc + 2;
+		slot = jumps;
+		if (!slot && pc == head) return true;
 	}
 	return false;
+}
+
+static bool same_trace(const struct trace *left, const struct trace *right) {
+	return !left->t == !right->t && left->pr == right->pr && left->unsure == right->unsure
+	       && !memcmp(left->r, right->r, sizeof(left->r))
+	       && !memcmp(left->loose, right->loose, sizeof(left->loose));
+}
+
+bool karashi_sh2_watch_loop(const struct karashi_sh2 *cpu, struct karashi_sh2_watch *watch) {
+	struct trace trace;
+	struct trace before;
+	unsigned rounds = 0;
+
+	if (!cpu->area[cpu->pc >> 24].base || (cpu->pc & 1) || cpu->delay_pending) return false;
+	memset(&trace, 0, sizeof(trace));
+	trace.watch = watch;
+	trace.t = cpu->sr & SH2_T;
+	trace.pr = cpu->pr;
+	memcpy(trace.r, cpu->r, sizeof(trace.r));
+	do {
+		before = trace;
+		if (rounds++ == TRACE_ROUNDS || !trace_loop(cpu, &trace)) return false;
+	} while (!same_trace(&before, &trace));
+	while (trace.count < KARASHI_SH2_WATCHES) {
+		watch->word[trace.count] = &steady_zero;
+		watch->seen[trace.count++] = 0;
+	}
+	return watch->loop <= KARASHI_SH2_QUANTUM;
 }
 
 static bool disturbed(struct karashi_sh2_calm *calm, const struct karashi_sh2 *cpu) {
@@ -2199,6 +2412,7 @@ static bool returned(struct karashi_sh2 *cpu, const struct karashi_sh2_jit_frame
 			if (frame->reason == KARASHI_SH2_JIT_SLOW_DELAY) return false;
 			break;
 		case KARASHI_SH2_JIT_POLL: cpu->polling = true; break;
+		case KARASHI_SH2_JIT_STORING: rest_storing(cpu); break;
 		default: break;
 	}
 	if (cpu->timer_debt >= cpu->timer_limit) flush_timers(cpu);

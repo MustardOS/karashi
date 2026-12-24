@@ -742,7 +742,7 @@ void retro_deinit(void) {
 void retro_get_system_info(struct retro_system_info *info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "Karashi";
-	info->library_version = "1.1.0";
+	info->library_version = "1.1.1";
 	info->valid_extensions = "bin|gen|md|smd|32x|sms|gg|sg|sg1000|sc|cue|iso|chd|m3u";
 	info->need_fullpath = false;
 	info->block_extract = false;

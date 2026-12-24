@@ -10,11 +10,14 @@
 #define DATA 0x2000u
 #define FRAME 0x2000u
 #define CODE 0x06001000u
+#define BOOT 0x800u
+#define BOOT_CODE 0x20000400u
 #define ROUNDS 40000u
 
 static uint8_t memory[2][MEMORY];
 static uint8_t frame[2][FRAME];
 static uint8_t start[MEMORY];
+static uint8_t boot[BOOT];
 static struct karashi_sh2 cpu[2];
 static uint32_t seed = 0x1234567;
 
@@ -80,11 +83,14 @@ static void prepare(unsigned index) {
 	bus.direct[0x06] = memory[index];
 	bus.direct_mask[0x06] = MEMORY - 1;
 	bus.direct_write[0x06] = KARASHI_SH2_STORE_PLAIN;
+	bus.boot = boot;
+	bus.boot_mask = BOOT - 1;
 	karashi_sh2_init(&cpu[index], &bus);
 }
 
 static uint32_t address(void) {
 	uint32_t value = random32();
+	if ((value & 0x1f0000) == 0) return 0xffffff40 + (random32() & 0x3f & (value & 0x3000 ? ~3u : ~0u));
 	uint32_t base = (value & 0x700) == 0 ? 0x04000000 : (value & 0x700) == 0x100 ? 0xc0000000 : (value & 0x700) == 0x200 ? 0x24020000 : 0x06000000 + DATA;
 	return base + (random32() & 0x1fff & ((value & 0x3000) ? ~3u : ~0u));
 }
@@ -102,6 +108,7 @@ static void compare(const char *stage, const uint16_t *code, unsigned count) {
 	            && (!cpu[0].delay_pending || cpu[0].delay_target == cpu[1].delay_target)
 	            && cpu[0].polling == cpu[1].polling && elapsed(&cpu[0]) == elapsed(&cpu[1])
 	            && !memcmp(memory[0], memory[1], MEMORY) && !memcmp(frame[0], frame[1], sizeof(frame[0]))
+	            && !memcmp(cpu[0].break_control, cpu[1].break_control, sizeof(cpu[0].break_control))
 	            && !memcmp(cpu[0].cache_ram, cpu[1].cache_ram, sizeof(cpu[0].cache_ram));
 	if (same) return;
 	printf("%s differs:", stage);
@@ -122,12 +129,20 @@ static void compare(const char *stage, const uint16_t *code, unsigned count) {
 static void run_case(const char *stage, const uint16_t *code, unsigned count, unsigned cycles, struct karashi_sh2_jit *jit) {
 	uint32_t registers[16];
 	uint32_t others[5];
+	uint32_t breaks[16];
+	uint32_t origin = random32() & 3 ? CODE : BOOT_CODE;
 	unsigned index;
 	unsigned side;
 
 	for (index = 0; index < 16; index++) registers[index] = random32() & 1 ? address() : random32() & 2 ? random32() : random32() & 0xff;
 	for (index = 0; index < 5; index++) others[index] = random32();
+	for (index = 0; index < 16; index++) breaks[index] = random32();
 	if (random32() & 1) others[0] = address();
+	memcpy(boot, start, BOOT);
+	for (index = 0; index < count; index++) {
+		boot[(BOOT_CODE & (BOOT - 1)) + index * 2] = (uint8_t) (code[index] >> 8);
+		boot[(BOOT_CODE & (BOOT - 1)) + index * 2 + 1] = (uint8_t) code[index];
+	}
 	for (side = 0; side < 2; side++) {
 		struct karashi_sh2 *unit = &cpu[side];
 		memcpy(memory[side], start, MEMORY);
@@ -138,12 +153,13 @@ static void run_case(const char *stage, const uint16_t *code, unsigned count, un
 		memset(frame[side], 0x5a, sizeof(frame[side]));
 		karashi_sh2_reset(unit);
 		memcpy(unit->r, registers, sizeof(registers));
-		unit->pc = CODE;
+		memcpy(unit->break_control, breaks, sizeof(breaks));
+		unit->pc = origin;
 		unit->gbr = others[0];
 		unit->vbr = others[1];
 		unit->mach = others[2];
 		unit->macl = others[3];
-		unit->pr = CODE + 8;
+		unit->pr = origin + 8;
 		unit->sr = others[4] & 0x3f3;
 		unit->interrupt_check = false;
 	}

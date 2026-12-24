@@ -209,6 +209,10 @@ static bool refreshing(const struct karashi_mars *mars, uint64_t cycles) {
 	return mclk >= mars->line_start + HBLANK_START && mclk < mars->line_start + HBLANK_START + REFRESH_LENGTH;
 }
 
+static void refresh_status(struct karashi_mars *mars) {
+	mars->status[0] = (uint16_t) ((mars->display & 1) | (vblank(mars) ? 0x8000 : 0));
+}
+
 static uint16_t vdp_read(const struct karashi_mars *mars, unsigned offset, uint64_t cycles) {
 	uint16_t value;
 
@@ -219,8 +223,7 @@ static uint16_t vdp_read(const struct karashi_mars *mars, unsigned offset, uint6
 		case 0x06: return mars->fill_address;
 		case 0x08: return mars->fill_data;
 		case 0x0a:
-			value = mars->display & 1;
-			if (vblank(mars)) value |= 0x8000;
+			value = mars->status[0];
 			if (hblank(mars, cycles)) value |= 0x4000;
 			if ((value & 0xc000) || !(mars->bitmap_mode & 3)) value |= 0x2000;
 			if (refreshing(mars, cycles)) value |= 2;
@@ -260,6 +263,7 @@ static void vdp_write(struct karashi_mars *mars, unsigned offset, uint16_t value
 			if (vblank(mars) || !(mars->bitmap_mode & 3)) {
 				mars->display = mars->select;
 				mars->swap_pending = false;
+				refresh_status(mars);
 				bind_frame_reads(mars);
 			} else mars->swap_pending = mars->select != mars->display;
 			break;
@@ -637,9 +641,13 @@ bool karashi_mars_set_recompiler(struct karashi_mars *mars, bool enabled) {
 	return mars->jit != NULL;
 }
 
-static const void *steady_register(void *context, uint32_t address) {
+static const void *steady_register(void *context, uint32_t address, uint16_t *loose) {
 	const struct karashi_mars_port *port = context;
 
+	if (address == 0x410a) {
+		*loose = 0x6002;
+		return port->mars->status;
+	}
 	return address >= 0x4020 && address < 0x4030 ? &port->mars->comm[(address & 15) >> 1] : NULL;
 }
 
@@ -669,6 +677,7 @@ void karashi_mars_reset(struct karashi_mars *mars, bool pal) {
 	mars->line = 0;
 	mars->height = 224;
 	mars->line_start = mars->clock = mars->pwm_time = 0;
+	refresh_status(mars);
 	mars->pwm_frames = 0;
 	for (index = 0; index < 2; index++) {
 		struct karashi_sh2_bus bus;
@@ -1001,6 +1010,7 @@ void karashi_mars_begin_line(struct karashi_mars *mars, unsigned line, unsigned 
 		}
 		raise(mars, PENDING_V);
 	}
+	refresh_status(mars);
 }
 
 void karashi_mars_end_frame(struct karashi_mars *mars) {
@@ -1196,6 +1206,7 @@ bool karashi_mars_load(struct karashi_mars *mars, struct karashi_state_reader *r
 	loaded = karashi_state_read_u64(reader, &mars->clock) && loaded;
 	loaded = karashi_state_read_u64(reader, &mars->pwm_time) && loaded;
 	if (!loaded) return false;
+	refresh_status(mars);
 	mars->fifo_read %= KARASHI_MARS_FIFO_SIZE;
 	if (mars->fifo_count > KARASHI_MARS_FIFO_SIZE) mars->fifo_count = KARASHI_MARS_FIFO_SIZE;
 	for (index = 0; index < 2; index++) if (mars->pwm_count[index] > 3) mars->pwm_count[index] = 3;

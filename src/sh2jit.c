@@ -12,6 +12,7 @@
 #define CODE_MARGIN 65536u
 #define ENTRY_COUNT (1u << 23)
 #define ENTRY_SIZE (ENTRY_COUNT * sizeof(uint32_t))
+#define BOOT_SIZE 0x4000u
 #define GRANULES (0x40000u >> KARASHI_SH2_GRANULE_SHIFT)
 #define CACHE_GRANULES (KARASHI_SH2_CACHE_RAM >> KARASHI_SH2_GRANULE_SHIFT)
 #define GRANULE_SIZE (1u << KARASHI_SH2_GRANULE_SHIFT)
@@ -29,7 +30,8 @@ enum jit_map {
 	MAP_ROM_THROUGH,
 	MAP_SDRAM,
 	MAP_SDRAM_THROUGH,
-	MAP_NONE,
+	MAP_BOOT,
+	MAP_NONE = MAP_BOOT + 4,
 	MAP_OVERLAY,
 	MAP_COUNT = MAP_OVERLAY + 2 * OVERLAYS
 };
@@ -87,6 +89,7 @@ struct karashi_sh2_jit {
 	uint32_t *next;
 	uint32_t *blocks;
 	uint32_t *entries[MAP_COUNT];
+	struct karashi_sh2_area boot[2];
 	uint32_t *log;
 	size_t logged;
 	size_t log_size;
@@ -479,11 +482,18 @@ static void emit_rotate(struct karashi_sh2_jit *jit) {
 static void emit_back(struct karashi_sh2_jit *jit) {
 	uint32_t *other[12];
 	uint32_t *fresh;
+	uint32_t *storing = NULL;
+	uint32_t *settled;
+	uint32_t *again;
+	uint32_t *first;
 	uint32_t *snapshot;
 	unsigned variant;
 	unsigned count;
 	unsigned index;
 
+	first = jit->next;
+	constant(jit, W0, KARASHI_SH2_STORING_ROUNDS);
+	store_word(jit, W0, CPU, OFFSET(storing));
 	snapshot = jit->next;
 	emit_status(jit, W0);
 	store_word(jit, W1, CPU, OFFSET(poll_pc));
@@ -500,10 +510,12 @@ static void emit_back(struct karashi_sh2_jit *jit) {
 		load_word(jit, W0, CPU, OFFSET(poll_pc));
 		subs(jit, ZERO, W0, W1);
 		fresh = jump_when(jit, NE, NULL);
-		patch(fresh, snapshot);
+		patch(fresh, first);
 		load_long(jit, W0, CPU, OFFSET(poll_stores));
 		subs64(jit, ZERO, W0, STORES);
-		other[count++] = jump_when(jit, NE, NULL);
+		if (variant) other[count++] = jump_when(jit, NE, NULL);
+		else storing = jump_when(jit, NE, NULL);
+		again = jit->next;
 		for (index = 0; index < 16; index += 2) {
 			load_pair(jit, W0, W3, CPU, OFFSET(poll_regs) + index * 4);
 			subs(jit, ZERO, W0, guest(index));
@@ -514,12 +526,26 @@ static void emit_back(struct karashi_sh2_jit *jit) {
 		load_word(jit, W3, CPU, OFFSET(poll_sr));
 		subs(jit, ZERO, W0, W3);
 		other[count++] = jump_when(jit, NE, NULL);
+		if (!variant) {
+			load_word(jit, W0, CPU, OFFSET(storing));
+			settled = jump_zero(jit, W0, false, false);
+			leave_with(jit, KARASHI_SH2_JIT_STORING);
+			here(jit, settled);
+		}
 		leave_with(jit, KARASHI_SH2_JIT_POLL);
 		for (index = 0; index < count; index++) {
 			if (variant) here(jit, other[index]);
-			else patch(other[index], snapshot);
+			else patch(other[index], first);
 		}
 		if (variant) leave_with(jit, KARASHI_SH2_JIT_EDGE);
+		else {
+			here(jit, storing);
+			load_word(jit, W0, CPU, OFFSET(storing));
+			add_constant(jit, W0, W0, -1);
+			store_word(jit, W0, CPU, OFFSET(storing));
+			patch(jump_zero(jit, W0, false, false), snapshot);
+			jump(jit, again);
+		}
 	}
 }
 
@@ -576,10 +602,25 @@ static void emit_dynamic(struct karashi_sh2_jit *jit) {
 	leave_with(jit, KARASHI_SH2_JIT_MISS);
 }
 
+static void emit_break_read(struct karashi_sh2_jit *jit, unsigned size) {
+	uint32_t *other;
+
+	add_constant(jit, W3, W0, 0xc0);
+	compare_constant(jit, W3, 0x40);
+	other = jump_when(jit, CS, NULL);
+	if (size == 2) put(jit, 0x521f0000u | W3 << 5 | W3);
+	constant(jit, W2, OFFSET(break_control));
+	add64(jit, W2, CPU, W2);
+	put(jit, (size == 2 ? 0x78e06800u : 0xb8606800u) | W3 << 16 | W2 << 5 | W0);
+	put(jit, 0xd65f03c0u);
+	here(jit, other);
+}
+
 static void emit_access(struct karashi_sh2_jit *jit, karashi_sh2_jit_access_t access, unsigned size) {
 	uint64_t address = (uint64_t) (uintptr_t) access;
 	unsigned index;
 
+	if (access == jit->read && size > 1) emit_break_read(jit, size);
 	put(jit, 0xa9bd7be4u); /* stp x4, x30, [sp, #-48]! */
 	put(jit, 0xa9011fe5u); /* stp x5, x7, [sp, #16] */
 	put(jit, 0xf90013f0u); /* str x16, [sp, #32] */
@@ -794,6 +835,8 @@ void karashi_sh2_jit_attach(struct karashi_sh2_jit *jit, struct karashi_sh2 *cpu
 	bus->cache_marks = NULL;
 	if (jit) {
 		jit->cpus[index & 1] = cpu;
+		bus->entries[0][0x00] = jit->entries[MAP_BOOT + (index & 1) * 2];
+		bus->entries[1][0x00] = jit->entries[MAP_BOOT + (index & 1) * 2 + 1];
 		bus->entries[0][0x02] = jit->entries[MAP_ROM];
 		bus->entries[1][0x02] = jit->entries[MAP_ROM_THROUGH];
 		bus->entries[0][0x06] = jit->entries[MAP_SDRAM];
@@ -853,6 +896,7 @@ static bool usable(const struct source *source, uint32_t pc) {
 	uint32_t offset = pc & source->area->mask;
 
 	if ((pc & 0xff000000) != source->top) return false;
+	if (!(source->top & 0xdf000000)) return (pc & 0xffffff) < BOOT_SIZE;
 	return !source->marks || source->heat[offset >> KARASHI_SH2_GRANULE_SHIFT] < source->limit;
 }
 
@@ -1312,14 +1356,93 @@ static bool delay_loop(const struct source *source, uint32_t target, uint32_t br
 	return counters == 1;
 }
 
+static bool branches(uint32_t opcode) {
+	uint32_t low = opcode & 0xff;
+
+	switch (opcode >> 12) {
+		case 0: return low == 0x03 || low == 0x23 || low == 0x0b || low == 0x1b || low == 0x2b;
+		case 4: return low == 0x0b || low == 0x2b || low == 0x0e;
+		case 8: return (opcode >> 8 & 15) >= 9;
+		case 10:
+		case 11:
+		case 15: return true;
+		case 12: return (opcode >> 8 & 15) == 3;
+		default: return false;
+	}
+}
+
+static bool stores_plainly(uint32_t opcode) {
+	uint32_t n = opcode >> 8 & 15;
+	uint32_t d = opcode & 15;
+
+	switch (opcode >> 12) {
+		case 0: return d >= 4 && d <= 6;
+		case 1: return true;
+		case 2: return d <= 2;
+		case 8: return n <= 1;
+		case 12: return n <= 2;
+		default: return false;
+	}
+}
+
+static uint32_t changes(uint32_t opcode) {
+	uint32_t n = 1u << (opcode >> 8 & 15);
+	uint32_t m = 1u << (opcode >> 4 & 15);
+	uint32_t d = opcode & 15;
+
+	switch (opcode >> 12) {
+		case 1: return 0;
+		case 2: return d == 7 || d == 8 || d == 12 || d >= 14 ? 0 : n;
+		case 3: return d <= 3 || (d >= 5 && d <= 7) || d == 13 ? 0 : n;
+		case 5:
+		case 7:
+		case 9:
+		case 13:
+		case 14: return n;
+		case 8:
+		case 12: return 1;
+		default: return n | m | 1;
+	}
+}
+
+static bool never_waits(const struct source *source, uint32_t target, uint32_t branch) {
+	uint32_t counted = 0;
+	uint32_t changed = 0;
+	uint32_t last = branch;
+	uint32_t opcode;
+
+	if (!usable(source, branch)) return false;
+	opcode = word_at(source, branch);
+	if ((opcode >> 12) == 10 || (opcode >> 8 & 0xfd) == 0x8d) last += 2;
+	for (; target <= last; target += 2) {
+		if (target == branch) continue;
+		if (!usable(source, target)) return false;
+		opcode = word_at(source, target);
+		if (branches(opcode)) return false;
+		if (stores_plainly(opcode)) return true;
+		if ((opcode & 0xf0ff) == 0x4010 || ((opcode >> 12) == 7 && opcode & 0xff)) {
+			uint32_t counter = 1u << (opcode >> 8 & 15);
+			changed |= counted & counter;
+			counted |= counter;
+		} else changed |= changes(opcode);
+	}
+	return (counted & ~changed) != 0;
+}
+
 static void land(
 	struct karashi_sh2_jit *jit, const struct source *source, uint32_t target, uint32_t from, uint32_t branch, int cost
 ) {
 	if (from - target - 1 < 48) {
+		bool delays = delay_loop(source, target, branch);
 		add_constant(jit, LEFT, LEFT, -cost);
-		constant(jit, W1, target);
-		constant(jit, W2, branch);
-		call(jit, delay_loop(source, target, branch) ? jit->routine_back_delay : jit->routine_back);
+		if (!delays && never_waits(source, target, branch)) {
+			constant(jit, W1, 1);
+			store_word(jit, W1, CPU, OFFSET(poll_pc));
+		} else {
+			constant(jit, W1, target);
+			constant(jit, W2, branch);
+			call(jit, delays ? jit->routine_back_delay : jit->routine_back);
+		}
 		compare_constant(jit, LEFT, 0);
 		stub(jit, STUB_EXPIRED, jump_when(jit, LE, NULL), target, NULL);
 	} else spend(jit, cost, target);
@@ -1581,6 +1704,13 @@ static bool describe(struct karashi_sh2_jit *jit, const struct karashi_sh2 *cpu,
 	unsigned side = cpu == jit->cpus[1];
 
 	source->area = cpu->area + (pc >> 24);
+	if (!(pc & 0xdf000000) && !source->area->base && cpu->bus.boot && (pc & 0xffffff) < BOOT_SIZE) {
+		const struct karashi_sh2_area boot = {
+			(uint8_t *) (uintptr_t) cpu->bus.boot, cpu->bus.boot_mask, 0, source->area->entries, NULL
+		};
+		jit->boot[side] = boot;
+		source->area = &jit->boot[side];
+	}
 	if ((pc & 1) || !source->area->base || !source->area->entries) return false;
 	if (!room_left(jit)) discard(jit);
 	if (source->area->entries == jit->entries[MAP_NONE]) choose_overlay(jit, side);
@@ -1619,6 +1749,12 @@ const void *karashi_sh2_jit_find(
 	const uint32_t *code;
 	unsigned generation = jit->generation;
 
+	source.area = cpu->area + (pc >> 24);
+	source.top = pc & 0xff000000;
+	if (!site && source.area->entries) {
+		code = known(jit, &source, pc);
+		if (code) return code;
+	}
 	if (!describe(jit, cpu, pc, &source)) return NULL;
 	code = known(jit, &source, pc);
 	if (!code) code = translate(jit, &source, pc);

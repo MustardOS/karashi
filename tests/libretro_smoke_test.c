@@ -265,7 +265,7 @@ int main(int argc, char **argv) {
 	memset(&info, 0, sizeof(info));
 	get_system_info(&info);
 	assert(info.library_name && strcmp(info.library_name, "Karashi") == 0);
-	assert(info.library_version && strcmp(info.library_version, "1.1.0") == 0);
+	assert(info.library_version && strcmp(info.library_version, "1.1.1") == 0);
 	assert(info.valid_extensions && strstr(info.valid_extensions, "sg"));
 
 	memset(&game, 0, sizeof(game));

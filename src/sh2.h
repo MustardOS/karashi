@@ -8,7 +8,7 @@
 
 #define KARASHI_SH2_CACHE_RAM 4096
 #define KARASHI_SH2_QUANTUM 24
-#define KARASHI_SH2_GRANULE_SHIFT 5
+#define KARASHI_SH2_GRANULE_SHIFT 2
 
 enum karashi_sh2_fault {
 	KARASHI_SH2_FAULT_NONE = 0,
@@ -26,9 +26,10 @@ typedef void (*karashi_sh2_serial_t)(void *context, uint8_t value);
 
 struct karashi_sh2_jit;
 
-typedef const void *(*karashi_sh2_steady_t)(void *context, uint32_t address);
+typedef const void *(*karashi_sh2_steady_t)(void *context, uint32_t address, uint16_t *loose);
 
 #define KARASHI_SH2_WATCHES 4
+#define KARASHI_SH2_STORING_ROUNDS 8
 
 struct karashi_sh2_watch {
 	const uint32_t *word[KARASHI_SH2_WATCHES];
@@ -102,6 +103,7 @@ struct karashi_sh2 {
 	uint32_t timer_limit;
 	bool polling;
 	bool yield;
+	uint32_t storing;
 	uint64_t stores;
 	uint64_t budget;
 	uint32_t poll_pc;

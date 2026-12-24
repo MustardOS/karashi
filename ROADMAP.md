@@ -140,11 +140,12 @@
 - [x] `.32x` content through Libretro with the real BIOS.
 - [x] Authored component test without SEGA firmware.
 - [x] Read-only direct maps for SH-2 boot ROM and frame-buffer reads, with 60-image deterministic regression coverage.
-- [x] Full average speed on the RG35XX-H in the nine games measured there, from 5.4 ms to 16.5 ms per frame.
+- [x] Full average speed on the RG35XX-H in 59 of the 60 images measured there, at 6.6 ms per frame on average.
   - [x] Faster portable SH-2 interpreter with instruction-equivalence tests.
   - [x] AArch64 SH-2 recompiler with write invalidation, giving the same video and audio as the interpreter on 60 images.
 - [ ] Resolve tests 56 and 128 of the Mars Check Program.
-- [ ] After Burner, WWF WrestleMania, Sangokushi IV, Metal Head, Pitfall and the Ecco demo.
+- [x] After Burner, WWF WrestleMania, Sangokushi IV, Metal Head and Pitfall.
+- [ ] The Ecco demo, which goes black after the SEGA logo.
 - [ ] SH-2 cache and bus timing.
 - [x] Built-in 32X start-up, with the 32X BIOS files optional.
 
