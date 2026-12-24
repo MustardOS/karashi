@@ -18,6 +18,7 @@ struct karashi_tms9918 {
 	uint8_t control_first;
 	uint8_t status;
 	bool control_pending;
+	bool all_sprites;
 	const karashi_pixel *palette;
 };
 

@@ -17,6 +17,8 @@ typedef void (*karashi_m68k_write_t)(void *context, uint32_t address, uint8_t va
 typedef uint16_t (*karashi_m68k_read16_t)(void *context, uint32_t address);
 typedef void (*karashi_m68k_write16_t)(void *context, uint32_t address, uint16_t value);
 typedef void (*karashi_m68k_ack_t)(void *context, unsigned level);
+typedef uint64_t (*karashi_m68k_await_t)(void *context, uint64_t limit);
+typedef unsigned (*karashi_m68k_service_t)(void *context, uint16_t opcode);
 
 struct karashi_m68k_bus {
 	void *context;
@@ -25,6 +27,10 @@ struct karashi_m68k_bus {
 	karashi_m68k_read16_t read16;
 	karashi_m68k_write16_t write16;
 	karashi_m68k_ack_t acknowledge;
+	karashi_m68k_await_t await;
+	karashi_m68k_service_t service;
+	unsigned refresh_period;
+	unsigned refresh_wait;
 	bool tas_read_only;
 	const uint8_t *read_map[256];
 	uint8_t *write_map[256];
@@ -38,10 +44,13 @@ struct karashi_m68k {
 	uint32_t usp;
 	uint32_t ssp;
 	uint64_t cycles;
-	uint16_t sr;
 	uint8_t irq_level;
-	enum karashi_m68k_fault fault;
+	uint8_t fault;
 	bool stopped;
+	bool address_error;
+	bool trace_pending;
+	bool unused[3];
+	uint16_t sr;
 	uint32_t illegal_count;
 	uint32_t address_error_count;
 	uint32_t first_illegal_pc;
@@ -55,11 +64,12 @@ struct karashi_m68k {
 	uint32_t prefetch_address;
 	unsigned extra;
 	uint8_t prefetch_count;
-	bool address_error;
 	bool error_write;
 	bool error_instruction;
-	bool trace_pending;
 	uint64_t bus_events;
+	uint64_t steady_events;
+	uint64_t steady_cycles;
+	uint64_t loop_steady;
 	uint64_t loop_cycles;
 	uint64_t loop_events;
 	uint32_t loop_pc;
@@ -67,6 +77,8 @@ struct karashi_m68k {
 	uint16_t loop_sr;
 	bool loop_valid;
 	bool loop_self;
+	bool guarded;
+	bool refused;
 	struct karashi_m68k_bus bus;
 };
 

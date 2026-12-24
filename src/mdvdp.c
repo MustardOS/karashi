@@ -666,6 +666,7 @@ static void render_sprites(struct karashi_mdvdp *vdp, unsigned field_line, unsig
 	unsigned limit = width == 320 ? 80 : 64;
 	unsigned line_limit = width == 320 ? 20 : 16;
 	unsigned budget = width;
+	bool extra = false;
 	unsigned on_line = 0;
 	unsigned index = 0;
 	unsigned count;
@@ -690,14 +691,15 @@ static void render_sprites(struct karashi_mdvdp *vdp, unsigned field_line, unsig
 			unsigned pixels = columns * 8;
 			unsigned column;
 
-			if (++on_line > line_limit) {
+			if (++on_line > line_limit && !extra) {
 				vdp->status |= STATUS_OVERFLOW;
-				break;
+				if (!vdp->all_sprites) break;
+				extra = true;
 			}
 			if (!x_word) {
 				if (seen) masked = true;
 			} else seen = true;
-			if (pixels > budget) pixels = budget;
+			if (pixels > budget && !vdp->all_sprites) pixels = budget;
 			if (attributes & 0x1000) row = (int) (rows * cell_height) - 1 - row;
 			for (column = 0; column * 8 < pixels && !masked; column++) {
 				unsigned source_column = attributes & 0x0800 ? columns - 1 - column : column;
@@ -714,15 +716,17 @@ static void render_sprites(struct karashi_mdvdp *vdp, unsigned field_line, unsig
 					unsigned colour = source & 1 ? pattern[source >> 1] & 15u : pattern[source >> 1] >> 4;
 					uint8_t *target = output + LINE_MARGIN + screen_x + (int) pixel;
 					if (!colour) continue;
-					if (*target & 15) vdp->status |= STATUS_COLLISION;
-					else *target = (uint8_t) (priority | palette | colour);
+					if (*target & 15) {
+						if (!extra && column * 8 < budget) vdp->status |= STATUS_COLLISION;
+					} else *target = (uint8_t) (priority | palette | colour);
 				}
 			}
-			budget -= pixels;
-			if (!budget) {
+			if (!extra && pixels < budget) budget -= pixels;
+			else if (!extra) {
 				vdp->dot_overflow = true;
 				vdp->status |= STATUS_OVERFLOW;
-				break;
+				if (!vdp->all_sprites) break;
+				extra = true;
 			}
 		}
 		index = size_link & 0x7f;

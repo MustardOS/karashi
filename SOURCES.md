@@ -58,6 +58,7 @@
 - ClownMDEmu Core: <https://github.com/Clownacy/clownmdemu-core>
 - mdcomp: <https://github.com/flamewing/mdcomp>
 - megadev: <https://github.com/drojaazu/megadev>
+- mega-ed-pub: <https://github.com/krikzz/mega-ed-pub>
 - Nuked-OPLL: <https://github.com/nukeykt/Nuked-OPLL>
 
 ## Other Notes
@@ -84,7 +85,7 @@ Source-assisted 32X performance analysis
 - PicoDrive revision `ec68ce858330cb1f90ece789f2191d82b5bec833`, particularly `cpu/sh2/compiler.c`, `pico/32x/32x.c`, `pico/32x/memory.c`, `pico/32x/draw.c` and `pico/32x/pwm.c`.
 - The comparison identified direct read maps, event-aware dual-SH-2 scheduling, polling wakeups and dynamic recompilation as its principal performance techniques.
 - Karashi independently added read-only direct windows for each SH-2 boot ROM and the current writable frame buffer.
-- The portable interpreter and 24-cycle synchronisation remain the reference path.
+- The portable interpreter remains the reference path, and the AArch64 recompiler was written and tested against it.
 
 Source-assisted Mega Drive serial EEPROM analysis:
 - Genesis Plus GX revision `2499cd3e3d1d8b7d0130d8b2825adb4cc608b2c0`, particularly `core/cart_hw/eeprom_i2c.c`;
@@ -121,9 +122,17 @@ Clown68000 independently confirms the 14 byte group 0 frame sequence and that th
 - Synchronises the Z80 to the current master clock position before changing BUSREQ.
 - Gates execution while BUSREQ or reset is active, and routes the bank window through the 68000 bus.
 
+Mega CD analysis:
+- megadev revision `7a7246c14b845ad2f1bd3c7d73afb04cf67d83ef`, particularly `docs/megacd_dev.md`, `docs/cdrom.md` and `docs/main_bios.md`, for the disc layout, gate array registers and BIOS calls.
+- mega-ed-pub revision `80708bec1c89813458ec02b6b364363addb8269d`, the `fpga/mapper/lib_mcd` files, for the CDC, CD drive, PCM, graphics unit, interrupt and word RAM behaviour.
+- Both are MIT-licensed. Karashi's code and tests were written independently.
+- SEGA's Mega CD BIOS files were run to compare start-up, BIOS call results and the backup RAM layout.
+- Short disassembled parts of the USA and Japanese BIOS were read to debug the hardware emulation, the boot hand-over, the main loop and the vertical interrupt.
+- No SEGA code, text, font or artwork is included in Karashi.
+- The default VDP register values in `src/scdmain.c` are those listed in megadev's `docs/main_bios.md`, because games rely on them.
+- The built-in BIOS font in `src/scdfont.c` is the common 5x7 dot-matrix character set, drawn in 8x8 cells.
+
 Future analysis:
 - mdcomp revision `72c6df405a75d322c5b3722da46c3abb864d3793`
  - Tooling reference for common Mega Drive compression schemes.
-- megadev revision `7a7246c14b845ad2f1bd3c7d73afb04cf67d83ef`
- - Mega CD development reference, particularly `docs/megacd_dev.md`, `docs/cdrom.md` and `docs/main_bios.md`.
 

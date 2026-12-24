@@ -7,6 +7,8 @@
 #include <stdint.h>
 
 #define KARASHI_SH2_CACHE_RAM 4096
+#define KARASHI_SH2_QUANTUM 24
+#define KARASHI_SH2_GRANULE_SHIFT 5
 
 enum karashi_sh2_fault {
 	KARASHI_SH2_FAULT_NONE = 0,
@@ -22,6 +24,18 @@ typedef uint32_t (*karashi_sh2_read32_t)(void *context, uint32_t address);
 typedef void (*karashi_sh2_write32_t)(void *context, uint32_t address, uint32_t value);
 typedef void (*karashi_sh2_serial_t)(void *context, uint8_t value);
 
+struct karashi_sh2_jit;
+
+typedef const void *(*karashi_sh2_steady_t)(void *context, uint32_t address);
+
+#define KARASHI_SH2_WATCHES 4
+
+struct karashi_sh2_watch {
+	const uint32_t *word[KARASHI_SH2_WATCHES];
+	uint32_t seen[KARASHI_SH2_WATCHES];
+	uint32_t loop;
+};
+
 struct karashi_sh2_bus {
 	void *context;
 	karashi_sh2_read8_t read;
@@ -31,11 +45,30 @@ struct karashi_sh2_bus {
 	karashi_sh2_read32_t read32;
 	karashi_sh2_write32_t write32;
 	karashi_sh2_serial_t serial;
+	karashi_sh2_steady_t steady;
 	const uint8_t *boot;
 	uint32_t boot_mask;
 	uint8_t *direct[32];
 	uint32_t direct_mask[32];
-	bool direct_write[32];
+	uint8_t direct_write[32];
+	uint32_t *entries[2][32];
+	uint8_t *marks[32];
+	uint32_t *cache_entries;
+	uint8_t *cache_marks;
+};
+
+enum karashi_sh2_store {
+	KARASHI_SH2_STORE_NONE = 0,
+	KARASHI_SH2_STORE_PLAIN,
+	KARASHI_SH2_STORE_OVERLAY
+};
+
+struct karashi_sh2_area {
+	uint8_t *base;
+	uint32_t mask;
+	uint32_t store;
+	uint32_t *entries;
+	uint8_t *marks;
 };
 
 struct karashi_sh2_dmac {
@@ -68,6 +101,7 @@ struct karashi_sh2 {
 	uint32_t timer_debt;
 	uint32_t timer_limit;
 	bool polling;
+	bool yield;
 	uint64_t stores;
 	uint64_t budget;
 	uint32_t poll_pc;
@@ -111,14 +145,27 @@ struct karashi_sh2 {
 	bool serial_busy;
 	uint32_t serial_countdown;
 	uint16_t bus_control[8];
+	uint32_t break_control[16];
 	uint8_t cache_ram[KARASHI_SH2_CACHE_RAM];
 	struct karashi_sh2_bus bus;
+	struct karashi_sh2_jit *jit;
+	struct karashi_sh2_area area[256];
 };
 
 void karashi_sh2_init(struct karashi_sh2 *cpu, const struct karashi_sh2_bus *bus);
 void karashi_sh2_reset(struct karashi_sh2 *cpu);
+void karashi_sh2_start(struct karashi_sh2 *cpu, uint32_t entry, uint32_t stack, uint32_t vectors, uint32_t base);
+void karashi_sh2_bind(struct karashi_sh2 *cpu);
+void karashi_sh2_bind_region(struct karashi_sh2 *cpu, unsigned region);
 unsigned karashi_sh2_step(struct karashi_sh2 *cpu);
 void karashi_sh2_run(struct karashi_sh2 *cpu, uint64_t target);
+uint64_t karashi_sh2_run_until(
+	struct karashi_sh2 *cpu, uint64_t end, uint64_t horizon, const struct karashi_sh2 *sleeper, const struct karashi_sh2_watch *watch
+);
+bool karashi_sh2_watch_loop(const struct karashi_sh2 *cpu, struct karashi_sh2_watch *watch);
+bool karashi_sh2_watch_changed(const struct karashi_sh2_watch *watch);
+bool karashi_sh2_run_pair(struct karashi_sh2 *cpus, unsigned *turn, uint64_t *quantum, uint64_t limit);
+uint64_t karashi_sh2_next_event(const struct karashi_sh2 *cpu);
 void karashi_sh2_set_irl(struct karashi_sh2 *cpu, unsigned level);
 void karashi_sh2_skip_idle(struct karashi_sh2 *cpu, uint64_t target);
 void karashi_sh2_wait(struct karashi_sh2 *cpu, uint64_t target);

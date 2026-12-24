@@ -1,4 +1,6 @@
 #include "content.h"
+#include "disc.h"
+#include "tray.h"
 #include "libretro.h"
 #include "md.h"
 #include "sg1000.h"
@@ -15,10 +17,11 @@
 #define KARASHI_MAX_HEIGHT KARASHI_SMSVDP_MAX_HEIGHT
 #define KARASHI_SAMPLE_RATE KARASHI_SEGA8_SAMPLE_RATE
 #define KARASHI_AUDIO_FRAMES 800
-#define KARASHI_STATE_VERSION 20
+#define KARASHI_STATE_VERSION 23
 #define KARASHI_STATE_CAPACITY (1536 * 1024)
 #define KARASHI_COPIER_HEADER 512
 #define KARASHI_MARS_ROM_CAPACITY 0x400000
+#define KARASHI_DISC_HEADER 2048
 #define KARASHI_CHEAT_SLOTS 64
 
 struct karashi_cheat {
@@ -42,6 +45,9 @@ static uint8_t *content_data;
 static const uint8_t *content_rom;
 static size_t content_size;
 static enum karashi_system content_system;
+static struct karashi_disc *content_disc;
+static unsigned tray_index;
+static bool tray_open;
 static enum karashi_region content_auto_region;
 static struct karashi_sg1000 sg1000;
 static struct karashi_sms sms;
@@ -77,7 +83,8 @@ static retro_log_printf_t log_cb;
 static bool sms_active(void);
 
 static bool md_active(void) {
-	return content_system == KARASHI_SYSTEM_MEGA_DRIVE || content_system == KARASHI_SYSTEM_32X;
+	return content_system == KARASHI_SYSTEM_MEGA_DRIVE || content_system == KARASHI_SYSTEM_32X
+	       || content_system == KARASHI_SYSTEM_MEGA_CD;
 }
 
 static uint8_t *cheat_byte(uint32_t address) {
@@ -161,10 +168,34 @@ static bool read_system_file(unsigned slot, const char *name, size_t minimum, si
 	return true;
 }
 
-static bool require_system_file(unsigned slot, const char *name, size_t minimum, size_t maximum) {
-	if (read_system_file(slot, name, minimum, maximum)) return true;
-	if (log_cb) log_cb(RETRO_LOG_ERROR, "[Karashi] Missing or invalid BIOS in the system folder: %s\n", name);
-	return false;
+static bool firmware_wanted(void) {
+	struct retro_variable variable = {"karashi_firmware", NULL};
+
+	return !environment_cb || !environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &variable) || !variable.value
+	       || strcmp(variable.value, "Built in") != 0;
+}
+
+static bool cartridge_wanted(void) {
+	struct retro_variable variable = {"karashi_backup_cartridge", NULL};
+
+	return environment_cb && environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &variable) && variable.value
+	       && strcmp(variable.value, "enabled") == 0;
+}
+
+static void read_mars_firmware(void) {
+	if (read_system_file(BIOS_MARS_68K, "32X_G_BIOS.BIN", 256, 256)
+	    && read_system_file(BIOS_MARS_MASTER, "32X_M_BIOS.BIN", 2048, 2048)
+	    && read_system_file(BIOS_MARS_SLAVE, "32X_S_BIOS.BIN", 1024, 1024)) return;
+	free_bios();
+	if (log_cb) log_cb(RETRO_LOG_INFO, "[Karashi] No complete 32X firmware in the system folder, using the built-in start-up\n");
+}
+
+static void read_scd_firmware(enum karashi_region region) {
+	const char *name = region == KARASHI_REGION_JAPAN ? "bios_CD_J.bin"
+	                   : region == KARASHI_REGION_EXPORT_PAL ? "bios_CD_E.bin" : "bios_CD_U.bin";
+
+	if (read_system_file(BIOS_MAIN, name, KARASHI_SCD_BIOS_SIZE, KARASHI_SCD_BIOS_SIZE)) return;
+	if (log_cb) log_cb(RETRO_LOG_INFO, "[Karashi] No %s in the system folder, using the built-in start-up\n", name);
 }
 
 static bool path_has_extension(const char *path, const char *extension) {
@@ -180,12 +211,15 @@ static bool path_has_extension(const char *path, const char *extension) {
 
 static bool load_bios(const char *path, enum karashi_region region) {
 	free_bios();
+	if (!firmware_wanted()) return true;
 	switch (content_system) {
 		case KARASHI_SYSTEM_32X:
+			read_mars_firmware();
 			read_system_file(BIOS_MAIN, "bios_MD.bin", 2048, 16384);
-			return require_system_file(BIOS_MARS_68K, "32X_G_BIOS.BIN", 256, 256)
-			       && require_system_file(BIOS_MARS_MASTER, "32X_M_BIOS.BIN", 2048, 2048)
-			       && require_system_file(BIOS_MARS_SLAVE, "32X_S_BIOS.BIN", 1024, 1024);
+			return true;
+		case KARASHI_SYSTEM_MEGA_CD:
+			read_scd_firmware(region);
+			return true;
 		case KARASHI_SYSTEM_MEGA_DRIVE:
 			read_system_file(BIOS_MAIN, "bios_MD.bin", 2048, 16384);
 			return true;
@@ -218,6 +252,13 @@ static enum karashi_region read_region(void) {
 
 static enum karashi_md_region read_md_region(void) {
 	struct retro_variable variable = {"karashi_region", NULL};
+	enum karashi_region region;
+
+	if (content_system == KARASHI_SYSTEM_MEGA_CD) {
+		region = read_region();
+		return region == KARASHI_REGION_JAPAN ? KARASHI_MD_REGION_JAPAN
+		       : region == KARASHI_REGION_EXPORT_PAL ? KARASHI_MD_REGION_EUROPE : KARASHI_MD_REGION_USA;
+	}
 
 	if (environment_cb && environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &variable) && variable.value) {
 		if (strcmp(variable.value, "Export NTSC") == 0) return KARASHI_MD_REGION_USA;
@@ -233,6 +274,14 @@ static enum karashi_md_pad read_md_pad_type(void) {
 	if (environment_cb && environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &variable) && variable.value
 	    && strcmp(variable.value, "6 button") == 0) return KARASHI_MD_PAD_SIX;
 	return KARASHI_MD_PAD_THREE;
+}
+
+static void apply_sprite_limit(void) {
+	struct retro_variable variable = {"karashi_sprite_limit", NULL};
+	bool all = environment_cb && environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &variable) && variable.value
+	           && strcmp(variable.value, "No limit") == 0;
+
+	md.vdp.all_sprites = sms.vdp.tms.all_sprites = sg1000.vdp.all_sprites = all;
 }
 
 static void apply_md_pads(void) {
@@ -262,6 +311,10 @@ static void describe_options(void) {
 	static const struct retro_variable variables[] = {
 		{"karashi_region", "Region; Auto|Export NTSC|Export PAL|Japan NTSC"},
 		{"karashi_md_pad", "Mega Drive controller; 3 button|6 button"},
+		{"karashi_sprite_limit", "Sprites per line; Original limit|No limit"},
+		{"karashi_firmware", "Firmware (restart); System folder|Built in"},
+		{"karashi_backup_cartridge", "Mega-CD backup RAM cartridge (restart); disabled|enabled"},
+		{"karashi_32x_recompiler", "32X recompiler (restart); enabled|disabled"},
 		{NULL, NULL}
 	};
 
@@ -533,6 +586,10 @@ static bool load_state(const void *data, size_t size) {
 		if (!karashi_md_load(&md_scratch, &reader) || !karashi_state_reader_finished(&reader)) return false;
 		md = md_scratch;
 		karashi_md_rebind(&md);
+		if (content_system == KARASHI_SYSTEM_MEGA_CD) {
+			if (tray_open) karashi_cdd_eject(&md.scd.cdd);
+			else if (md.scd.cdd.status == KARASHI_CDD_OPEN) karashi_cdd_insert(&md.scd.cdd, content_disc);
+		}
 		return true;
 	}
 	return false;
@@ -546,7 +603,23 @@ static void measure_state(void) {
 	free(buffer);
 }
 
+static bool recompiler_wanted(void) {
+	struct retro_variable variable = {"karashi_32x_recompiler", NULL};
+
+	return !environment_cb || !environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &variable) || !variable.value
+	       || strcmp(variable.value, "disabled") != 0;
+}
+
+static void close_disc(void) {
+	karashi_disc_close(content_disc);
+	content_disc = NULL;
+	md.scd.cdd.disc = NULL;
+}
+
 static void unload_content(void) {
+	karashi_mars_set_recompiler(&md.mars, false);
+	close_disc();
+	karashi_tray_clear();
 	free(content_data);
 	content_data = NULL;
 	content_rom = NULL;
@@ -613,7 +686,13 @@ unsigned retro_api_version(void) {
 void retro_set_environment(retro_environment_t callback) {
 	struct retro_log_callback logging;
 
+	static const struct retro_system_content_info_override overrides[] = {
+		{"cue|iso|chd|m3u", true, false},
+		{NULL, false, false}
+	};
+
 	environment_cb = callback;
+	callback(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void *) overrides);
 	if (callback(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging)) log_cb = logging.log;
 	describe_options();
 	describe_controllers();
@@ -663,8 +742,8 @@ void retro_deinit(void) {
 void retro_get_system_info(struct retro_system_info *info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "Karashi";
-	info->library_version = "1.0.9";
-	info->valid_extensions = "bin|gen|md|smd|32x|sms|gg|sg|sg1000|sc";
+	info->library_version = "1.1.0";
+	info->valid_extensions = "bin|gen|md|smd|32x|sms|gg|sg|sg1000|sc|cue|iso|chd|m3u";
 	info->need_fullpath = false;
 	info->block_extract = false;
 }
@@ -707,6 +786,7 @@ void retro_reset(void) {
 	if (content_system == KARASHI_SYSTEM_SG1000) karashi_sg1000_reset(&sg1000);
 	else if (sms_active()) karashi_sms_reset(&sms);
 	else if (md_active()) karashi_md_reset(&md);
+	apply_sprite_limit();
 }
 
 static void apply_option_updates(void) {
@@ -714,6 +794,7 @@ static void apply_option_updates(void) {
 	struct retro_system_av_info info;
 
 	if (!environment_cb || !environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) || !updated) return;
+	apply_sprite_limit();
 	if (sms_active()) {
 		enum karashi_region region = read_region();
 		karashi_sms_set_region(
@@ -842,13 +923,139 @@ void retro_cheat_set(unsigned index, bool enabled, const char *code) {
 	cheat->has_compare = has_compare;
 }
 
+static bool load_disc(const char *path) {
+	uint8_t sector[KARASHI_DISC_SECTOR];
+	enum karashi_region region;
+
+	if (md.mars_present) karashi_mars_set_recompiler(&md.mars, false);
+	close_disc();
+	content_disc = karashi_disc_open(path);
+	if (!content_disc || !karashi_disc_read(content_disc, 0, sector)) {
+		if (log_cb) log_cb(RETRO_LOG_ERROR, "[Karashi] This disc image could not be read\n");
+		close_disc();
+		return false;
+	}
+	free(content_data);
+	content_data = malloc(KARASHI_DISC_HEADER);
+	if (!content_data) {
+		close_disc();
+		return false;
+	}
+	memcpy(content_data, sector + 16, KARASHI_DISC_HEADER);
+	content_rom = content_data;
+	content_size = KARASHI_DISC_HEADER;
+	content_system = KARASHI_SYSTEM_MEGA_CD;
+	content_auto_region = karashi_content_disc_region(content_data, content_size);
+	region = read_region();
+	load_bios(path, region);
+	karashi_md_init(&md, content_rom, content_size);
+	karashi_md_attach_scd(&md, bios_data[BIOS_MAIN], content_disc);
+	if (cartridge_wanted()) karashi_md_attach_cart(&md);
+	karashi_md_set_region(&md, read_md_region());
+	return true;
+}
+
+static bool eject_disc(bool ejected) {
+	const char *path = karashi_tray_path(tray_index);
+
+	if (content_system != KARASHI_SYSTEM_MEGA_CD) return false;
+	if (ejected == tray_open) return true;
+	if (ejected) {
+		karashi_cdd_eject(&md.scd.cdd);
+		karashi_disc_close(content_disc);
+		content_disc = NULL;
+		tray_open = true;
+		return true;
+	}
+	content_disc = path ? karashi_disc_open(path) : NULL;
+	if (path && !content_disc) {
+		if (log_cb) log_cb(RETRO_LOG_ERROR, "[Karashi] This disc image could not be read\n");
+		return false;
+	}
+	karashi_cdd_insert(&md.scd.cdd, content_disc);
+	tray_open = false;
+	return true;
+}
+
+static bool is_ejected(void) {
+	return tray_open;
+}
+
+static unsigned disc_index(void) {
+	return tray_index;
+}
+
+static bool choose_disc(unsigned index) {
+	if (!tray_open) return false;
+	tray_index = index < karashi_tray_count() ? index : karashi_tray_count();
+	return true;
+}
+
+static bool replace_disc(unsigned index, const struct retro_game_info *game) {
+	if (!tray_open || !karashi_tray_replace(index, game ? game->path : NULL)) return false;
+	if (!game && tray_index > index) tray_index--;
+	return true;
+}
+
+static bool initial_disc(unsigned index, const char *path) {
+	(void) path;
+	tray_index = index;
+	return true;
+}
+
+static bool disc_path(unsigned index, char *path, size_t size) {
+	const char *found = karashi_tray_path(index);
+
+	if (!found || strlen(found) >= size) return false;
+	memcpy(path, found, strlen(found) + 1);
+	return true;
+}
+
+static void offer_discs(void) {
+	static const struct retro_disk_control_ext_callback extended = {
+		eject_disc, is_ejected, disc_index, choose_disc, karashi_tray_count, replace_disc, karashi_tray_add,
+		initial_disc, disc_path, karashi_tray_label
+	};
+	static const struct retro_disk_control_callback basic = {
+		eject_disc, is_ejected, disc_index, choose_disc, karashi_tray_count, replace_disc, karashi_tray_add
+	};
+	unsigned version = 0;
+
+	if (environment_cb(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION, &version) && version >= 1) {
+		environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, (void *) &extended);
+	} else environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, (void *) &basic);
+}
+
+static void begin_content(void) {
+	apply_sprite_limit();
+	if (md_active()) apply_md_pads();
+	video_height = md_active() ? md.height : KARASHI_HEIGHT;
+	video_width = KARASHI_MD_WIDTH;
+	describe_input();
+	measure_state();
+}
+
 bool retro_load_game(const struct retro_game_info *game) {
 	uint8_t *copy;
 	size_t capacity;
 	enum karashi_region region;
 
-	if (!game || !game->data || game->size == 0) return false;
+	if (!game) return false;
 	retro_cheat_reset();
+	if (game->path && karashi_content_is_disc(game->path)) {
+		if (!karashi_tray_load(game->path)) return false;
+		if (tray_index >= karashi_tray_count()) tray_index = 0;
+		tray_open = false;
+		if (!load_disc(karashi_tray_path(tray_index))) {
+			karashi_tray_clear();
+			return false;
+		}
+		offer_discs();
+		begin_content();
+		return true;
+	}
+	if (!game->data || game->size == 0) return false;
+	close_disc();
 	capacity = game->size;
 	if (karashi_content_detect(game->path, game->data, game->size) == KARASHI_SYSTEM_32X
 	    && capacity < KARASHI_MARS_ROM_CAPACITY) capacity = KARASHI_MARS_ROM_CAPACITY;
@@ -902,15 +1109,12 @@ bool retro_load_game(const struct retro_game_info *game) {
 				bios_data[BIOS_MARS_SLAVE], bios_size[BIOS_MARS_SLAVE]
 			);
 			karashi_mars_set_rom_capacity(&md.mars, KARASHI_MARS_ROM_CAPACITY);
+			karashi_mars_set_recompiler(&md.mars, recompiler_wanted());
 		}
 		karashi_md_set_tmss(&md, bios_data[BIOS_MAIN], bios_size[BIOS_MAIN]);
 		karashi_md_set_region(&md, read_md_region());
-		apply_md_pads();
 	}
-	video_height = md_active() ? md.height : KARASHI_HEIGHT;
-	video_width = KARASHI_MD_WIDTH;
-	describe_input();
-	measure_state();
+	begin_content();
 	return true;
 }
 
@@ -936,6 +1140,7 @@ void *retro_get_memory_data(unsigned id) {
 		return id == RETRO_MEMORY_SYSTEM_RAM ? sg1000.sc3000 ? sg1000.work_ram : sg1000.ram : NULL;
 	}
 	if (md_active()) {
+		if (id == RETRO_MEMORY_SAVE_RAM && md.scd_present) return md.scd.backup;
 		if (id == RETRO_MEMORY_SAVE_RAM) return md.eeprom_present || md.sram_persistent ? md.sram : NULL;
 		return id == RETRO_MEMORY_SYSTEM_RAM ? md.work_ram : NULL;
 	}
@@ -951,6 +1156,7 @@ size_t retro_get_memory_size(unsigned id) {
 	}
 	if (md_active()) {
 		if (id == RETRO_MEMORY_SAVE_RAM) {
+			if (md.scd_present) return sizeof(md.scd.backup);
 			if (md.eeprom_present) return md.eeprom_size;
 			return md.sram_persistent ? md.sram_size : 0;
 		}

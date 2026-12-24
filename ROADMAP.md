@@ -140,13 +140,13 @@
 - [x] `.32x` content through Libretro with the real BIOS.
 - [x] Authored component test without SEGA firmware.
 - [x] Read-only direct maps for SH-2 boot ROM and frame-buffer reads, with 60-image deterministic regression coverage.
-- [ ] Full speed on the RG35XX-H.
-  - [ ] Cached portable SH-2 block interpreter with write invalidation and instruction-equivalence tests.
-  - [ ] Optional AArch64 SH-2 recompiler after the portable block path is stable.
-  - [ ] Event-aware coarse scheduling that preserves the 60-image video and audio hashes.
+- [x] Full average speed on the RG35XX-H in the nine games measured there, from 5.4 ms to 16.5 ms per frame.
+  - [x] Faster portable SH-2 interpreter with instruction-equivalence tests.
+  - [x] AArch64 SH-2 recompiler with write invalidation, giving the same video and audio as the interpreter on 60 images.
+- [ ] Resolve tests 56 and 128 of the Mars Check Program.
 - [ ] After Burner, WWF WrestleMania, Sangokushi IV, Metal Head, Pitfall and the Ecco demo.
 - [ ] SH-2 cache and bus timing.
-- [x] Required 32X BIOS.
+- [x] Built-in 32X start-up, with the 32X BIOS files optional.
 
 ## M5: compatibility and performance
 
@@ -179,5 +179,13 @@
 ## M6: remaining expansion hardware
 
 - [ ] Mega-CD and Sega CD.
-  - [ ] Use megadev revision `7a7246c14b845ad2f1bd3c7d73afb04cf67d83ef` as an MIT-licensed development-document reference for BIOS, gate-array, CD-ROM and subsystem bring-up.
+  - [x] Sub 68000, gate array, word RAM modes, graphics unit and timers.
+  - [x] CD drive, CDC, CD audio and PCM sound.
+  - [x] CUE, ISO, CHD and M3U images with disc changes.
+  - [x] Built-in BIOS, with US, European and Japanese BIOS files optional.
+  - [x] Internal backup RAM and the 128 KiB backup RAM cartridge.
+  - [x] Component tests without SEGA firmware or disc images.
+  - [ ] 32X games on CD.
+  - [ ] CD audio reads through the CDC.
+  - [ ] Compatibility pass over a complete disc collection.
 - [x] Optional BIOS boot for Master System, Game Gear and Mega Drive.

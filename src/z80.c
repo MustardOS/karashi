@@ -775,9 +775,19 @@ void karashi_z80_init(struct karashi_z80 *cpu, const struct karashi_z80_bus *bus
 }
 
 void karashi_z80_reset(struct karashi_z80 *cpu) {
-	struct karashi_z80_bus bus = cpu->bus;
+	struct karashi_z80 old = *cpu;
+
 	memset(cpu, 0, sizeof(*cpu));
-	cpu->bus = bus;
+	cpu->bus = old.bus;
+	cpu->bc = old.bc;
+	cpu->de = old.de;
+	cpu->hl = old.hl;
+	cpu->af_alt = old.af_alt;
+	cpu->bc_alt = old.bc_alt;
+	cpu->de_alt = old.de_alt;
+	cpu->hl_alt = old.hl_alt;
+	cpu->ix = old.ix;
+	cpu->iy = old.iy;
 	cpu->af = 0xffff;
 	cpu->sp = 0xffff;
 }

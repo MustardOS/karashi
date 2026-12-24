@@ -7,6 +7,7 @@
 #define STATUS_OVERFLOW 0x40
 #define STATUS_COLLISION 0x20
 #define SPRITES_PER_LINE 8
+#define SPRITES 64
 #define PRIORITY 0x80
 
 static void update_colors(struct karashi_smsvdp *vdp);
@@ -203,13 +204,13 @@ static void sprite_line(struct karashi_smsvdp *vdp, unsigned line, uint8_t *indi
 	unsigned height = (registers[1] & 0x02) ? 16 : 8;
 	unsigned zoom = registers[1] & 0x01;
 	bool occupied[KARASHI_SMSVDP_WIDTH];
-	unsigned visible[SPRITES_PER_LINE];
-	int tops[SPRITES_PER_LINE];
+	unsigned visible[SPRITES];
+	int tops[SPRITES];
 	unsigned count = 0;
 	unsigned sprite;
 	unsigned slot;
 
-	for (sprite = 0; sprite < 64; sprite++) {
+	for (sprite = 0; sprite < SPRITES; sprite++) {
 		unsigned raw_y = vram[(table + sprite) & VRAM_MASK];
 		int top;
 		if (raw_y == 0xd0 && vdp->height == KARASHI_SMSVDP_HEIGHT) break;
@@ -217,7 +218,7 @@ static void sprite_line(struct karashi_smsvdp *vdp, unsigned line, uint8_t *indi
 		if ((int) line < top || (int) line >= top + (int) (height << zoom)) continue;
 		if (count == SPRITES_PER_LINE) {
 			vdp->tms.status |= STATUS_OVERFLOW;
-			break;
+			if (!vdp->tms.all_sprites) break;
 		}
 		visible[count] = sprite;
 		tops[count++] = top;
@@ -243,7 +244,7 @@ static void sprite_line(struct karashi_smsvdp *vdp, unsigned line, uint8_t *indi
 				int x = left + (int) ((pixel << zoom) + copy);
 				if (x < 0 || x >= KARASHI_SMSVDP_WIDTH) continue;
 				if (occupied[x]) {
-					vdp->tms.status |= STATUS_COLLISION;
+					if (slot < SPRITES_PER_LINE) vdp->tms.status |= STATUS_COLLISION;
 					continue;
 				}
 				occupied[x] = true;

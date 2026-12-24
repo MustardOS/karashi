@@ -13,6 +13,7 @@ Karashi contains no copied implementation code from the projects below. They are
 | ClownMDEmu Core by Clownacy | Portable Mega Drive, Mega-CD, VDP and sound-system reference | GNU Affero General Public License version 3 |
 | mdcomp by flamewing and contributors | Mega Drive compression-format implementations and development tooling | 0BSD for `src/asm`; GNU LGPL version 3 for the remainder |
 | megadev by Damian Rogers | Mega Drive and Mega-CD development kit and technical documentation | MIT |
+| mega-ed-pub by krikzz | Mega-CD hardware behaviour in the Mega EverDrive FPGA sources | MIT |
 | emu2413 by Mitsutaka Okazaki and contributors | Portable YM2413 model used during the initial FM implementation | MIT |
 | Nuked-OPLL by Nuke.YKT | Cycle-level YM2413 reference and independent instrument-ROM comparison | GNU GPL version 2 or later |
 | Sandopolis by pixel-clover and contributors | Portable SEGA emulator, cartridge-memory comparison and property-test reference | MIT |

@@ -48,6 +48,7 @@ struct karashi_mdvdp {
 	bool odd_frame;
 	bool hv_latched;
 	bool dot_overflow;
+	bool all_sprites;
 	karashi_mdvdp_dma_read_t dma_read;
 	void *dma_context;
 	uint8_t vram[KARASHI_MD_VRAM_SIZE];

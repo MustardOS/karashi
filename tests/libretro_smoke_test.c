@@ -265,7 +265,7 @@ int main(int argc, char **argv) {
 	memset(&info, 0, sizeof(info));
 	get_system_info(&info);
 	assert(info.library_name && strcmp(info.library_name, "Karashi") == 0);
-	assert(info.library_version && strcmp(info.library_version, "1.0.9") == 0);
+	assert(info.library_version && strcmp(info.library_version, "1.1.0") == 0);
 	assert(info.valid_extensions && strstr(info.valid_extensions, "sg"));
 
 	memset(&game, 0, sizeof(game));
@@ -473,6 +473,8 @@ int main(int argc, char **argv) {
 	unload_game();
 
 	static const uint8_t z80_marker[] = {0x3e, 0x5a, 0x32, 0, 0xc1, 0x76};
+	uint8_t md_vectors[sizeof(z80_marker)];
+	memcpy(md_vectors, cartridge, sizeof(md_vectors));
 	memcpy(cartridge, z80_marker, sizeof(z80_marker));
 	game.path = "karashi-diagnostic.sms";
 	expected_height = 192;
@@ -492,10 +494,18 @@ int main(int argc, char **argv) {
 	unload_game();
 
 	game.path = "karashi-diagnostic.32x";
-	assert(!load_game(&game));
+	memcpy(cartridge, md_vectors, sizeof(md_vectors));
+	expected_width = 256;
+	expected_height = 224;
+	assert(load_game(&game));
+	run();
+	ram = get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+	assert(ram[0x100] == 0x5a);
+	unload_game();
 	write_bios("32X_G_BIOS.BIN", 256, 0, diagnostic, sizeof(diagnostic));
 	write_bios("32X_M_BIOS.BIN", 2048, 0, diagnostic, sizeof(diagnostic));
-	assert(!load_game(&game));
+	assert(load_game(&game));
+	unload_game();
 	write_bios("32X_S_BIOS.BIN", 1024, 0, diagnostic, sizeof(diagnostic));
 	assert(load_game(&game));
 	unload_game();

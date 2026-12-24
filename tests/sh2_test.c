@@ -125,6 +125,46 @@ static void test_boot_window_and_cache_alias(void) {
 	assert(cpu.r[2] == 0x5678);
 }
 
+static void test_delay_slot_literals(void) {
+	struct karashi_sh2 cpu;
+	struct fixture fixture;
+
+	initialise(&cpu, &fixture);
+	put16(&fixture, 0x100, 0xa07e);
+	put16(&fixture, 0x102, 0x9101);
+	put16(&fixture, 0x204, 0x1234);
+	put16(&fixture, 0x200, 0xaf7e);
+	put16(&fixture, 0x202, 0xd201);
+	put32(&fixture, 0x104, 0xcafef00d);
+	put16(&fixture, 0x108, 0x0000);
+	karashi_sh2_step(&cpu);
+	karashi_sh2_step(&cpu);
+	assert(cpu.pc == 0x200 && cpu.r[1] == 0x1234);
+	karashi_sh2_step(&cpu);
+	karashi_sh2_step(&cpu);
+	assert(cpu.pc == 0x100 && cpu.r[2] == 0xcafef00d);
+}
+
+static void test_break_registers(void) {
+	struct karashi_sh2 cpu;
+	struct fixture fixture;
+
+	initialise(&cpu, &fixture);
+	cpu.r[1] = 0xffffff40;
+	cpu.r[2] = 0x89ab;
+	cpu.r[3] = 0xffffff60;
+	cpu.r[4] = 0x12345678;
+	put16(&fixture, 0x100, 0x2121);
+	put16(&fixture, 0x102, 0x6511);
+	put16(&fixture, 0x104, 0x2342);
+	put16(&fixture, 0x106, 0x6632);
+	karashi_sh2_step(&cpu);
+	karashi_sh2_step(&cpu);
+	karashi_sh2_step(&cpu);
+	karashi_sh2_step(&cpu);
+	assert(cpu.r[5] == 0xffff89ab && cpu.r[6] == 0x12345678);
+}
+
 static void test_delayed_branch_and_subroutine(void) {
 	struct karashi_sh2 cpu;
 	struct fixture fixture;
@@ -646,6 +686,8 @@ int main(void) {
 	test_memory_and_sign_extension();
 	test_boot_window_and_cache_alias();
 	test_delayed_branch_and_subroutine();
+	test_delay_slot_literals();
+	test_break_registers();
 	test_string_multiply_and_tas();
 	test_conditional_branches();
 	test_carry_overflow_and_long_multiply();

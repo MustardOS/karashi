@@ -72,11 +72,24 @@ enum karashi_system karashi_content_detect(const char *path, const uint8_t *data
 		if (extension_is(path, "md") || extension_is(path, "gen")) return KARASHI_SYSTEM_MEGA_DRIVE;
 	}
 	if (extension_is(path, "32x")) return KARASHI_SYSTEM_32X;
+	if (karashi_content_is_disc(path)) return KARASHI_SYSTEM_MEGA_CD;
 	if (extension_is(path, "smd")) {
 		return KARASHI_SYSTEM_MEGA_DRIVE;
 	}
 
 	return KARASHI_SYSTEM_UNKNOWN;
+}
+
+bool karashi_content_is_disc(const char *path) {
+	return extension_is(path, "cue") || extension_is(path, "iso") || extension_is(path, "chd") || extension_is(path, "m3u");
+}
+
+enum karashi_region karashi_content_disc_region(const uint8_t *header, size_t size) {
+	unsigned length;
+
+	if (size < 0x210 || header[0x208] != 0x60 || header[0x209]) return KARASHI_REGION_JAPAN;
+	length = (unsigned) header[0x20a] << 8 | header[0x20b];
+	return length == 0x57a ? KARASHI_REGION_EXPORT_NTSC : KARASHI_REGION_EXPORT_PAL;
 }
 
 bool karashi_content_is_sc3000(const char *path) {
@@ -154,6 +167,7 @@ const char *karashi_system_name(enum karashi_system system) {
 		case KARASHI_SYSTEM_GAME_GEAR: return "Game Gear";
 		case KARASHI_SYSTEM_MEGA_DRIVE: return "Mega Drive / Genesis";
 		case KARASHI_SYSTEM_32X: return "32X";
+		case KARASHI_SYSTEM_MEGA_CD: return "Mega-CD / Sega CD";
 		default: return "Unknown";
 	}
 }

@@ -250,7 +250,11 @@ static void test_interrupts(void) {
 	assert(cpu.sp == 0x8ffe);
 	assert(fixture.memory[0x8ffe] == 2);
 
+	cpu.ix = 0x1c40;
+	cpu.hl_alt = 0x5678;
 	karashi_z80_reset(&cpu);
+	assert(cpu.pc == 0 && cpu.sp == 0xffff && cpu.af == 0xffff);
+	assert(cpu.ix == 0x1c40 && cpu.hl_alt == 0x5678);
 	cpu.pc = 0x1234;
 	cpu.sp = 0x9000;
 	cpu.iff1 = true;

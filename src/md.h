@@ -6,6 +6,7 @@
 #include "mars.h"
 #include "eeprom.h"
 #include "mdvdp.h"
+#include "scd.h"
 #include "sn76489.h"
 #include "spi_eeprom.h"
 #include "ym2612.h"
@@ -133,6 +134,7 @@ struct karashi_md {
 	bool z80_bus_requested;
 	bool z80_reset_asserted;
 	bool mars_present;
+	bool scd_present;
 	bool tmss_mapped;
 	const uint8_t *tmss;
 	size_t tmss_size;
@@ -144,6 +146,7 @@ struct karashi_md {
 	uint8_t sram[KARASHI_MD_SRAM_SIZE];
 	struct karashi_paprium paprium;
 	struct karashi_mars mars;
+	struct karashi_scd scd;
 	karashi_pixel video[KARASHI_MD_WIDTH * KARASHI_MD_MAX_HEIGHT];
 	int16_t audio[KARASHI_MD_AUDIO_CAPACITY * 2];
 	int16_t fm[KARASHI_MD_FM_CAPACITY * 2];
@@ -154,6 +157,8 @@ void karashi_md_attach_mars(
 	struct karashi_md *machine, const uint8_t *boot_68k, const uint8_t *master, size_t master_size,
 	const uint8_t *slave, size_t slave_size
 );
+void karashi_md_attach_cart(struct karashi_md *machine);
+void karashi_md_attach_scd(struct karashi_md *machine, const uint8_t *bios, struct karashi_disc *disc);
 void karashi_md_set_tmss(struct karashi_md *machine, const uint8_t *tmss, size_t tmss_size);
 void karashi_md_set_region(struct karashi_md *machine, enum karashi_md_region region);
 void karashi_md_change_region(struct karashi_md *machine, enum karashi_md_region region);

@@ -1,8 +1,11 @@
 #include "md.h"
 
+#include "scdmain.h"
+
 #include <stddef.h>
 #include <string.h>
 
+/* The main bus takes two CPU clocks at each 128-clock refresh boundary. */
 #define M68K_REFRESH_PERIOD 128u
 #define M68K_REFRESH_WAIT 2u
 
@@ -308,9 +311,23 @@ static uint8_t open_bus(const struct karashi_md *machine, uint32_t address) {
 	return rom_byte(machine, machine->cpu.pc + (address & 1));
 }
 
+static uint64_t expansion_await(void *context, uint64_t limit) {
+	struct karashi_md *machine = context;
+	if (machine->scd_present) return (karashi_scd_await(&machine->scd, limit * 7) + 6) / 7;
+	return (karashi_mars_await(&machine->mars, limit * 7) + 6) / 7;
+}
+
 static bool mars_access(struct karashi_md *machine, uint32_t address) {
 	if (!machine->mars_present || !karashi_mars_owns(&machine->mars, address)) return false;
-	if (address >= 0xa15100) karashi_mars_run(&machine->mars, now(machine));
+	if (address >= 0xa15100) {
+		karashi_mars_run(&machine->mars, now(machine));
+		if ((address & 0x3f0) == 0x120 || (address & 0x3fe) == 0x102) {
+			machine->cpu.steady_events++;
+			machine->cpu.steady_cycles = machine->cpu.cycles;
+		}
+	}
+	else if (address >= 0x840000 && address < 0x880000 && now(machine) >= machine->mars.clock + KARASHI_MD_MARS_SLICE)
+		karashi_mars_run(&machine->mars, now(machine));
 	return true;
 }
 
@@ -371,9 +388,41 @@ static void eeprom_write(struct karashi_md *machine, uint32_t address, uint8_t v
 	karashi_eeprom_write_lines(&machine->eeprom, scl, sda, machine->sram);
 }
 
+static void map_scd(struct karashi_md *machine) {
+	struct karashi_m68k_bus *bus = &machine->cpu.bus;
+	unsigned page;
+
+	for (page = 0; page < 0x40; page++) {
+		bus->read_map[page] = karashi_scd_read_page(&machine->scd, page);
+		bus->write_map[page] = karashi_scd_write_page(&machine->scd, page);
+	}
+	machine->scd.mapped = true;
+}
+
+static void sync_scd(struct karashi_md *machine) {
+	karashi_scd_run(&machine->scd, now(machine));
+	if (!machine->scd.mapped) map_scd(machine);
+}
+
+static bool scd_access(struct karashi_md *machine, uint32_t address) {
+	if (!machine->scd_present || !karashi_scd_owns(address)) return false;
+	sync_scd(machine);
+	if (karashi_scd_steady(address)) {
+		machine->cpu.steady_events++;
+		machine->cpu.steady_cycles = machine->cpu.cycles;
+	}
+	return true;
+}
+
+static void scd_write(struct karashi_md *machine, uint32_t address, uint16_t value, uint16_t lanes) {
+	karashi_scd_write(&machine->scd, address, value, lanes);
+	if (!machine->scd.mapped) map_scd(machine);
+}
+
 static void update_maps(struct karashi_md *machine) {
 	struct karashi_m68k_bus *bus = &machine->cpu.bus;
-	bool plain = machine->mapper == KARASHI_MD_MAPPER_STANDARD && !machine->tmss_mapped && !machine->mars_present;
+	bool plain = machine->mapper == KARASHI_MD_MAPPER_STANDARD && !machine->tmss_mapped && !machine->scd_present;
+	bool adapted = plain && machine->mars_present && karashi_mars_owns(&machine->mars, 0);
 	unsigned page;
 
 	for (page = 0; page < 256; page++) {
@@ -383,9 +432,12 @@ static void update_maps(struct karashi_md *machine) {
 		           && !(machine->jcart_present && start >= 0x380000)
 		           && !(eeprom_read_active(machine, start));
 		if (machine->mapper == KARASHI_MD_MAPPER_PAPRIUM && !machine->tmss_mapped && page && start < machine->rom_size) rom = true;
+		if (adapted && !page) rom = false;
 		bus->read_map[page] = rom ? machine->rom + start : NULL;
 		bus->write_map[page] = NULL;
 	}
+	for (page = 0x88; adapted && page < 0xa0; page++) bus->read_map[page] = karashi_mars_rom_page(&machine->mars, page);
+	if (machine->scd_present) map_scd(machine);
 	for (page = 0xe0; page < 0x100; page++) {
 		bus->read_map[page] = machine->work_ram;
 		bus->write_map[page] = machine->work_ram;
@@ -398,6 +450,14 @@ void karashi_md_rebind(struct karashi_md *machine) {
 	machine->vdp.dma_context = machine;
 	update_maps(machine);
 	if (machine->mars_present) karashi_mars_rebind(&machine->mars);
+	if (machine->scd_present) {
+		karashi_scd_rebind(&machine->scd);
+		map_scd(machine);
+	}
+}
+
+static bool cart_access(const struct karashi_md *machine, uint32_t address) {
+	return machine->scd_present && machine->scd.cart_present && address >= 0x400000 && address < 0x800000;
 }
 
 static uint8_t memory_read(void *context, uint32_t address) {
@@ -405,7 +465,11 @@ static uint8_t memory_read(void *context, uint32_t address) {
 	uint32_t sram_offset;
 
 	if (mars_access(machine, address)) return karashi_mars_read8(&machine->mars, address);
+	if (scd_access(machine, address)) {
+		return (uint8_t) (karashi_scd_read16(&machine->scd, address) >> (address & 1 ? 0 : 8));
+	}
 
+	if (cart_access(machine, address)) return karashi_scd_cart_read(&machine->scd, address);
 	if (machine->mapper == KARASHI_MD_MAPPER_SF004
 	    && (address == 0xa13001 || address == 0xa13005 || address == 0xa13009)) return 0;
 	if (machine->jcart_present && address >= 0x380000 && address < 0x400000) {
@@ -471,9 +535,14 @@ static void memory_write(void *context, uint32_t address, uint8_t value) {
 	}
 	if (mars_access(machine, address)) {
 		karashi_mars_write8(&machine->mars, address, value);
+		if (address >= 0xa15100 && address < 0xa15106) update_maps(machine);
 		return;
 	}
 
+	if (scd_access(machine, address)) {
+		scd_write(machine, address, (uint16_t) (value << 8 | value), address & 1 ? 0x00ff : 0xff00);
+		return;
+	}
 	if (machine->mapper == KARASHI_MD_MAPPER_SF004 && address == 0x000d01) {
 		machine->sram_enabled = (value & 0x80) != 0;
 		update_maps(machine);
@@ -509,6 +578,10 @@ static void memory_write(void *context, uint32_t address, uint8_t value) {
 	}
 	if (address >= 0xe00000) {
 		machine->work_ram[address & 0xffff] = value;
+		return;
+	}
+	if (cart_access(machine, address)) {
+		karashi_scd_cart_write(&machine->scd, address, value);
 		return;
 	}
 	if (sram_index(machine, address, &sram_offset)) {
@@ -557,6 +630,7 @@ static uint16_t memory_read16(void *context, uint32_t address) {
 	if (machine->mapper == KARASHI_MD_MAPPER_PAPRIUM && !machine->tmss_mapped && address < 0x10000)
 		return karashi_paprium_read(machine, address);
 	if (mars_access(machine, address)) return karashi_mars_read16(&machine->mars, address);
+	if (scd_access(machine, address)) return karashi_scd_read16(&machine->scd, address);
 
 	if (address >= 0xe00000) {
 		address &= 0xfffe;
@@ -589,9 +663,14 @@ static void memory_write16(void *context, uint32_t address, uint16_t value) {
 
 	if (mars_access(machine, address)) {
 		karashi_mars_write16(&machine->mars, address, value);
+		if (address >= 0xa15100 && address < 0xa15106) update_maps(machine);
 		return;
 	}
 
+	if (scd_access(machine, address)) {
+		scd_write(machine, address, value, 0xffff);
+		return;
+	}
 	if (machine->mapper == KARASHI_MD_MAPPER_PAPRIUM && address == 0x1fea && !machine->tmss_mapped) {
 		karashi_paprium_command(machine, value);
 		return;
@@ -639,6 +718,11 @@ static uint16_t dma_read(void *context, uint32_t address) {
 	if (address >= 0xe00000) {
 		address &= 0xfffe;
 		return (uint16_t) ((uint16_t) machine->work_ram[address] << 8 | machine->work_ram[address + 1]);
+	}
+	if (machine->scd_present) {
+		if (address >= 0x400000) return 0xffff;
+		if (address >= 0x200000) sync_scd(machine);
+		return karashi_scd_dma_read(&machine->scd, address);
 	}
 	if (machine->sram_mode != KARASHI_MD_SRAM_BOTH
 	    && (sram_index(machine, address, &sram_offset) || sram_index(machine, address + 1, &sram_offset))) {
@@ -752,6 +836,8 @@ static void detect_cartridge(struct karashi_md *machine) {
 		{"T-81033", KARASHI_MD_EEPROM_ACCLAIM_WORD, 0x00ff, 0x0003, 1},
 		{"T-081276", KARASHI_MD_EEPROM_ACCLAIM, 0x00ff, 0x0007, 1},
 		{"T-81406", KARASHI_MD_EEPROM_ACCLAIM, 0x01ff, 0x000f, 1},
+		{"T-8104B", KARASHI_MD_EEPROM_ACCLAIM, 0x01ff, 0x000f, 1},
+		{"T-8102B", KARASHI_MD_EEPROM_ACCLAIM, 0x00ff, 0x0007, 1},
 		{"T-081586", KARASHI_MD_EEPROM_ACCLAIM, 0x07ff, 0x000f, 1},
 		{"T-81476", KARASHI_MD_EEPROM_ACCLAIM, 0x1fff, 0x003f, 2},
 		{"T-81576", KARASHI_MD_EEPROM_ACCLAIM, 0x1fff, 0x003f, 2},
@@ -958,6 +1044,16 @@ void karashi_md_attach_mars(
 	karashi_md_reset(machine);
 }
 
+void karashi_md_attach_cart(struct karashi_md *machine) {
+	machine->scd.cart_present = true;
+}
+
+void karashi_md_attach_scd(struct karashi_md *machine, const uint8_t *bios, struct karashi_disc *disc) {
+	karashi_scd_init(&machine->scd, bios, disc);
+	machine->scd_present = true;
+	karashi_md_reset(machine);
+}
+
 void karashi_md_set_tmss(struct karashi_md *machine, const uint8_t *tmss, size_t tmss_size) {
 	machine->tmss = tmss_size ? tmss : NULL;
 	machine->tmss_size = machine->tmss ? tmss_size : 0;
@@ -977,7 +1073,7 @@ void karashi_md_change_region(struct karashi_md *machine, enum karashi_md_region
 	if (active == KARASHI_MD_REGION_AUTO) active = header_region(machine);
 	machine->pal = active == KARASHI_MD_REGION_EUROPE;
 	machine->version = (uint8_t) ((active == KARASHI_MD_REGION_JAPAN ? 0x00 : 0x80)
-	                              | (machine->pal ? 0x40 : 0) | 0x20 | (machine->tmss ? 1 : 0));
+	                              | (machine->pal ? 0x40 : 0) | (machine->scd_present ? 0 : 0x20) | (machine->tmss ? 1 : 0));
 	machine->master_clock = machine->pal ? KARASHI_MD_PAL_CLOCK : KARASHI_MD_NTSC_CLOCK;
 	if (old_clock && old_clock != machine->master_clock) {
 		machine->audio_clock = (uint32_t) ((uint64_t) machine->audio_clock * machine->master_clock / old_clock);
@@ -985,6 +1081,7 @@ void karashi_md_change_region(struct karashi_md *machine, enum karashi_md_region
 	machine->psg.clock_rate = machine->master_clock / 15;
 	karashi_mdvdp_set_pal(&machine->vdp, machine->pal);
 	if (machine->mars_present) machine->mars.pal = machine->pal;
+	if (machine->scd_present) machine->scd.main_clock = machine->master_clock;
 }
 
 void karashi_md_set_pad(struct karashi_md *machine, unsigned port, enum karashi_md_pad type) {
@@ -998,11 +1095,14 @@ void karashi_md_reset(struct karashi_md *machine) {
 
 	if (region == KARASHI_MD_REGION_AUTO) region = header_region(machine);
 	machine->pal = region == KARASHI_MD_REGION_EUROPE;
-	machine->version = (uint8_t) ((region == KARASHI_MD_REGION_JAPAN ? 0x00 : 0x80) | (machine->pal ? 0x40 : 0) | 0x20 | (machine->tmss ? 1 : 0));
+	machine->version = (uint8_t) ((region == KARASHI_MD_REGION_JAPAN ? 0x00 : 0x80) | (machine->pal ? 0x40 : 0) | (machine->scd_present ? 0 : 0x20) | (machine->tmss ? 1 : 0));
 	machine->tmss_mapped = machine->tmss != NULL;
 	memset(machine->tmss_key, 0, sizeof(machine->tmss_key));
 	machine->master_clock = machine->pal ? KARASHI_MD_PAL_CLOCK : KARASHI_MD_NTSC_CLOCK;
-	detect_cartridge(machine);
+	if (machine->scd_present) {
+		machine->mapper = KARASHI_MD_MAPPER_STANDARD;
+		karashi_scd_reset(&machine->scd, machine->master_clock);
+	} else detect_cartridge(machine);
 	if (machine->mapper == KARASHI_MD_MAPPER_PAPRIUM) {
 		karashi_paprium_reset(machine);
 		machine->sram_present = machine->sram_persistent = true;
@@ -1046,6 +1146,10 @@ void karashi_md_reset(struct karashi_md *machine) {
 	main_bus.read16 = memory_read16;
 	main_bus.write16 = memory_write16;
 	main_bus.acknowledge = acknowledge;
+	main_bus.await = expansion_await;
+	main_bus.service = machine->scd_present ? karashi_scdmain_service : NULL;
+	main_bus.refresh_period = M68K_REFRESH_PERIOD;
+	main_bus.refresh_wait = M68K_REFRESH_WAIT;
 	main_bus.tas_read_only = true;
 	karashi_m68k_init(&machine->cpu, &main_bus);
 	update_maps(machine);
@@ -1063,7 +1167,10 @@ void karashi_md_reset(struct karashi_md *machine) {
 	machine->vdp.dma_context = machine;
 	machine->vdp.pal = machine->pal;
 	karashi_mdvdp_reset(&machine->vdp);
-	if (machine->mars_present) karashi_mars_reset(&machine->mars, machine->pal);
+	if (machine->mars_present) {
+		karashi_mars_reset(&machine->mars, machine->pal);
+		update_maps(machine);
+	}
 	karashi_sn76489_reset(&machine->psg, machine->master_clock / 15);
 	karashi_ym2612_reset(&machine->ym);
 }
@@ -1076,31 +1183,16 @@ double karashi_md_frame_rate(const struct karashi_md *machine) {
 	return (double) machine->master_clock / ((double) KARASHI_MD_LINE_MCLK * (machine->pal ? 313 : 262));
 }
 
-static void run_main_cpu(struct karashi_m68k *cpu, uint64_t limit) {
-	while (cpu->cycles < limit) {
-		/* The main bus takes two CPU clocks at each 128-clock refresh boundary. */
-		uint64_t refresh = cpu->cycles - cpu->cycles % M68K_REFRESH_PERIOD + M68K_REFRESH_PERIOD;
-		uint64_t end = refresh < limit ? refresh : limit;
-		karashi_m68k_run(cpu, end);
-		if (!cpu->stopped && cpu->fault == KARASHI_M68K_FAULT_NONE && cpu->cycles >= refresh) {
-			cpu->cycles += M68K_REFRESH_WAIT;
-		}
-	}
-}
-
 static void run_cpu(struct karashi_md *machine, uint64_t target) {
 	while (machine->cpu.cycles * 7 < target) {
 		uint64_t slice = target;
-		if (machine->mars_present && machine->cpu.cycles * 7 + KARASHI_MD_MARS_SLICE < target) {
-			slice = machine->cpu.cycles * 7 + KARASHI_MD_MARS_SLICE;
-		}
 		uint64_t ahead = slice - machine->cpu.cycles * 7;
-		run_main_cpu(
+		karashi_m68k_run(
 			&machine->cpu, machine->cpu.cycles + (ahead <= UINT32_MAX - 6 ? ((uint32_t) ahead + 6) / 7 : (ahead + 6) / 7)
 		);
-		if (machine->mars_present) karashi_mars_run(&machine->mars, machine->cpu.cycles * 7);
 	}
-	if (machine->mars_present) karashi_mars_run(&machine->mars, target);
+	if (machine->mars_present) karashi_mars_run(&machine->mars, machine->cpu.cycles * 7);
+	if (machine->scd_present) sync_scd(machine);
 }
 
 static void mix_audio(struct karashi_md *machine) {
@@ -1178,6 +1270,7 @@ void karashi_md_run_frame(struct karashi_md *machine) {
 	psg_sync(machine, machine->line_start);
 	mix_audio(machine);
 	if (machine->mars_present) karashi_mars_mix_audio(&machine->mars, machine->audio, machine->audio_frames);
+	if (machine->scd_present) karashi_scd_mix_audio(&machine->scd, machine->audio, machine->audio_frames, KARASHI_MD_SAMPLE_RATE);
 	if (machine->mars_present) karashi_mars_end_frame(&machine->mars);
 	machine->width = karashi_mdvdp_width(&machine->vdp);
 	machine->height = height;
@@ -1225,6 +1318,7 @@ bool karashi_md_save(const struct karashi_md *machine, struct karashi_state_writ
 	karashi_state_write_bool(writer, machine->jcart_th);
 	karashi_state_write_bool(writer, machine->z80_bus_requested);
 	if (machine->mars_present) karashi_mars_save(&machine->mars, writer);
+	if (machine->scd_present) karashi_scd_save(&machine->scd, writer);
 	return karashi_state_write_bool(writer, machine->z80_reset_asserted);
 }
 
@@ -1266,6 +1360,7 @@ bool karashi_md_load(struct karashi_md *machine, struct karashi_state_reader *re
 	loaded = karashi_state_read_bool(reader, &machine->jcart_th) && loaded;
 	loaded = karashi_state_read_bool(reader, &machine->z80_bus_requested) && loaded;
 	if (machine->mars_present) loaded = karashi_mars_load(&machine->mars, reader) && loaded;
+	if (machine->scd_present) loaded = karashi_scd_load(&machine->scd, reader) && loaded;
 	loaded = karashi_state_read_bool(reader, &machine->z80_reset_asserted) && loaded;
 	if (!loaded) return false;
 	machine->audio_clock %= machine->master_clock;

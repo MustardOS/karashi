@@ -159,7 +159,7 @@ static void sprite_line(struct karashi_tms9918 *vdp, unsigned y, karashi_pixel *
 	unsigned size = (vdp->registers[1] & 0x02) ? 16 : 8;
 	unsigned magnification = (vdp->registers[1] & 0x01) ? 2 : 1;
 	bool occupied[KARASHI_TMS9918_WIDTH] = {false};
-	unsigned visible[4];
+	unsigned visible[32];
 	unsigned visible_count = 0;
 	unsigned sprite;
 
@@ -169,7 +169,7 @@ static void sprite_line(struct karashi_tms9918 *vdp, unsigned y, karashi_pixel *
 		if (!sprite_row(vdp, sprite, y, &source_row)) continue;
 		if (visible_count == 4) {
 			if (!(vdp->status & 0x40)) vdp->status = (uint8_t) ((vdp->status & 0xa0) | 0x40 | sprite);
-			break;
+			if (!vdp->all_sprites) break;
 		}
 		visible[visible_count++] = sprite;
 	}
@@ -196,8 +196,10 @@ static void sprite_line(struct karashi_tms9918 *vdp, unsigned y, karashi_pixel *
 			for (copy = 0; copy < magnification; copy++) {
 				int x = left + (int) (source_x * magnification + copy);
 				if (x < 0 || x >= KARASHI_TMS9918_WIDTH) continue;
-				if (occupied[x]) vdp->status |= 0x20;
-				occupied[x] = true;
+				if (visible_count < 4) {
+					if (occupied[x]) vdp->status |= 0x20;
+					occupied[x] = true;
+				}
 				if (attributes & 15) row[x] = color(vdp, attributes);
 			}
 		}

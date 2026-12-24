@@ -1,4 +1,5 @@
 #include "sh2.h"
+#include "sh2jit.h"
 
 #include <string.h>
 
@@ -117,7 +118,7 @@ static uint8_t *direct(const struct karashi_sh2 *cpu, uint32_t address) {
 }
 
 static uint8_t *direct_store(const struct karashi_sh2 *cpu, uint32_t address) {
-	return cpu->bus.direct_write[(address >> 24) & 0x1f] ? direct(cpu, address) : NULL;
+	return cpu->bus.direct_write[(address >> 24) & 0x1f] == KARASHI_SH2_STORE_PLAIN ? direct(cpu, address) : NULL;
 }
 
 static uint8_t read8(struct karashi_sh2 *cpu, uint32_t address) {
@@ -170,9 +171,16 @@ static uint32_t read32(struct karashi_sh2 *cpu, uint32_t address) {
 	return (uint32_t) read16(cpu, address) << 16 | read16(cpu, address + 2);
 }
 
+static void changed(struct karashi_sh2 *cpu, uint32_t address) {
+	const struct karashi_sh2_area *area = cpu->area + (address >> 24);
+
+	if (area->marks) karashi_sh2_jit_written(cpu->jit, area->marks, address & area->mask);
+}
+
 static void write8(struct karashi_sh2 *cpu, uint32_t address, uint8_t value) {
 	uint8_t *data = direct_store(cpu, address);
 
+	changed(cpu, address);
 	cpu->stores++;
 	if (data) *data = value;
 	else if (on_chip(address)) io_write(cpu, address & 0x1ff, 1, value);
@@ -189,6 +197,7 @@ static void write16(struct karashi_sh2 *cpu, uint32_t address, uint16_t value) {
 		address_error(cpu);
 		return;
 	}
+	changed(cpu, address);
 	data = direct_store(cpu, address);
 	if (data) {
 		data[0] = (uint8_t) (value >> 8);
@@ -210,6 +219,7 @@ static void write32(struct karashi_sh2 *cpu, uint32_t address, uint32_t value) {
 		address_error(cpu);
 		return;
 	}
+	changed(cpu, address);
 	data = direct_store(cpu, address);
 	if (data) {
 		data[0] = (uint8_t) (value >> 24);
@@ -314,8 +324,16 @@ static void divide(struct karashi_sh2 *cpu) {
 	cpu->dividend_low = (uint32_t) (int32_t) quotient;
 }
 
-static uint32_t io_long(struct karashi_sh2 *cpu, unsigned offset) {
-	flush_timers(cpu);
+static const uint32_t break_masks[16] = {
+	0xffffffff, 0xffffffff, 0x00ff0000, 0, 0, 0, 0, 0,
+	0xffffffff, 0xffffffff, 0x00ff0000, 0, 0xffffffff, 0xffffffff, 0xf4dc0000, 0
+};
+
+static bool break_register(unsigned offset) {
+	return offset >= 0x140 && offset < 0x180;
+}
+
+static uint32_t io_register(const struct karashi_sh2 *cpu, unsigned offset) {
 	switch (offset & 0x1fc) {
 		case 0x100:
 		case 0x120: return cpu->divisor;
@@ -346,8 +364,14 @@ static uint32_t io_long(struct karashi_sh2 *cpu, unsigned offset) {
 		case 0x1b0: return cpu->dma_operation;
 		default:
 			if (offset >= 0x1e0) return cpu->bus_control[(offset - 0x1e0) >> 2];
+			if (break_register(offset)) return cpu->break_control[(offset - 0x140) >> 2];
 			return 0;
 	}
+}
+
+static uint32_t io_long(struct karashi_sh2 *cpu, unsigned offset) {
+	if (offset < 0x100) flush_timers(cpu);
+	return io_register(cpu, offset);
 }
 
 static uint16_t io_word(struct karashi_sh2 *cpu, unsigned offset) {
@@ -446,6 +470,7 @@ static void io_write_long(struct karashi_sh2 *cpu, unsigned offset, uint32_t val
 			break;
 		default:
 			if (offset >= 0x1e0) cpu->bus_control[(offset - 0x1e0) >> 2] = (uint16_t) value;
+			else if (break_register(offset)) cpu->break_control[(offset - 0x140) >> 2] = value & break_masks[(offset - 0x140) >> 2];
 			break;
 	}
 }
@@ -562,7 +587,14 @@ static void frt_count(struct karashi_sh2 *cpu, uint32_t ticks) {
 		if (step == to_b) cpu->frt_status |= FTCSR_OCFB;
 		if (step == to_a) {
 			cpu->frt_status |= FTCSR_OCFA;
-			if (cpu->frt_status & FTCSR_CCLRA) cpu->frt_counter = 0;
+			if (cpu->frt_status & FTCSR_CCLRA) {
+				uint32_t period = cpu->frt_compare[0];
+				cpu->frt_counter = 0;
+				if (period && ticks > period) {
+					if (cpu->frt_compare[1] && cpu->frt_compare[1] <= period) cpu->frt_status |= FTCSR_OCFB;
+					ticks = (ticks - 1) % period + 1;
+				}
+			}
 		}
 	}
 }
@@ -584,13 +616,14 @@ static void advance_timers(struct karashi_sh2 *cpu, unsigned cycles) {
 	}
 	if (cpu->wdt_control & WTCSR_TME) {
 		unsigned divider = wdt_divider[cpu->wdt_control & 7];
+		uint32_t count;
 		cpu->wdt_clock += cycles;
-		while (cpu->wdt_clock >= divider) {
-			cpu->wdt_clock -= divider;
-			if (!++cpu->wdt_counter) {
-				if (cpu->wdt_control & WTCSR_INTERVAL) cpu->wdt_reset |= 0x80;
-				else cpu->wdt_control |= WTCSR_OVF;
-			}
+		count = cpu->wdt_counter + cpu->wdt_clock / divider;
+		cpu->wdt_clock %= divider;
+		cpu->wdt_counter = (uint8_t) count;
+		if (count > 0xff) {
+			if (cpu->wdt_control & WTCSR_INTERVAL) cpu->wdt_reset |= 0x80;
+			else cpu->wdt_control |= WTCSR_OVF;
 		}
 	}
 }
@@ -924,9 +957,9 @@ static unsigned group2(struct karashi_sh2 *cpu, uint16_t opcode, unsigned n, uns
 		case 0: write8(cpu, cpu->r[n], (uint8_t) cpu->r[m]); return 1;
 		case 1: write16(cpu, cpu->r[n], (uint16_t) cpu->r[m]); return 1;
 		case 2: write32(cpu, cpu->r[n], cpu->r[m]); return 1;
-		case 4: cpu->r[n] -= 1; write8(cpu, cpu->r[n], (uint8_t) cpu->r[m]); return 1;
-		case 5: cpu->r[n] -= 2; write16(cpu, cpu->r[n], (uint16_t) cpu->r[m]); return 1;
-		case 6: cpu->r[n] -= 4; write32(cpu, cpu->r[n], cpu->r[m]); return 1;
+		case 4: value = cpu->r[m]; cpu->r[n] -= 1; write8(cpu, cpu->r[n], (uint8_t) value); return 1;
+		case 5: value = cpu->r[m]; cpu->r[n] -= 2; write16(cpu, cpu->r[n], (uint16_t) value); return 1;
+		case 6: value = cpu->r[m]; cpu->r[n] -= 4; write32(cpu, cpu->r[n], value); return 1;
 		case 7:
 			if (cpu->r[n] & 0x80000000) cpu->sr |= SH2_Q;
 			else cpu->sr &= ~SH2_Q;
@@ -1100,7 +1133,7 @@ static unsigned group8(struct karashi_sh2 *cpu, uint16_t opcode, unsigned n) {
 	}
 }
 
-static unsigned group12(struct karashi_sh2 *cpu, uint16_t opcode, uint32_t instruction_pc) {
+static unsigned group12(struct karashi_sh2 *cpu, uint16_t opcode, uint32_t code_base) {
 	uint32_t displacement = opcode & 0xff;
 	uint32_t address;
 	uint8_t value;
@@ -1113,7 +1146,7 @@ static unsigned group12(struct karashi_sh2 *cpu, uint16_t opcode, uint32_t instr
 		case 0xc4: cpu->r[0] = (uint32_t) (int32_t) (int8_t) read8(cpu, cpu->gbr + displacement); return 1;
 		case 0xc5: cpu->r[0] = (uint32_t) (int32_t) (int16_t) read16(cpu, cpu->gbr + displacement * 2); return 1;
 		case 0xc6: cpu->r[0] = read32(cpu, cpu->gbr + displacement * 4); return 1;
-		case 0xc7: cpu->r[0] = ((instruction_pc + 4) & ~3u) + displacement * 4; return 1;
+		case 0xc7: cpu->r[0] = (code_base & ~3u) + displacement * 4; return 1;
 		case 0xc8: set_t(cpu, !(cpu->r[0] & displacement)); return 1;
 		case 0xc9: cpu->r[0] &= displacement; return 1;
 		case 0xca: cpu->r[0] ^= displacement; return 1;
@@ -1133,6 +1166,29 @@ static unsigned group12(struct karashi_sh2 *cpu, uint16_t opcode, uint32_t instr
 	}
 }
 
+void karashi_sh2_bind_region(struct karashi_sh2 *cpu, unsigned region) {
+	struct karashi_sh2_area area = {
+		cpu->bus.direct[region & 31], cpu->bus.direct_mask[region & 31], cpu->bus.direct_write[region & 31],
+		cpu->bus.entries[0][region & 31], cpu->bus.marks[region & 31]
+	};
+
+	cpu->area[region & 31] = area;
+	area.entries = cpu->bus.entries[1][region & 31];
+	cpu->area[(region & 31) | 0x20] = area;
+}
+
+void karashi_sh2_bind(struct karashi_sh2 *cpu) {
+	const struct karashi_sh2_area cache = {
+		cpu->cache_ram, KARASHI_SH2_CACHE_RAM - 1, KARASHI_SH2_STORE_PLAIN, cpu->bus.cache_entries, cpu->bus.cache_marks
+	};
+	unsigned region;
+
+	for (region = 0; region < 32; region++) {
+		karashi_sh2_bind_region(cpu, region);
+		cpu->area[region | 0xc0] = cache;
+	}
+}
+
 void karashi_sh2_init(struct karashi_sh2 *cpu, const struct karashi_sh2_bus *bus) {
 	memset(cpu, 0, sizeof(*cpu));
 	if (bus) cpu->bus = *bus;
@@ -1141,9 +1197,13 @@ void karashi_sh2_init(struct karashi_sh2 *cpu, const struct karashi_sh2_bus *bus
 
 void karashi_sh2_reset(struct karashi_sh2 *cpu) {
 	struct karashi_sh2_bus bus = cpu->bus;
+	struct karashi_sh2_jit *jit = cpu->jit;
 
+	karashi_sh2_jit_flush(jit);
 	memset(cpu, 0, sizeof(*cpu));
 	cpu->bus = bus;
+	cpu->jit = jit;
+	karashi_sh2_bind(cpu);
 	cpu->sr = SH2_I;
 	cpu->frt_enable = 0x01;
 	cpu->frt_compare[0] = cpu->frt_compare[1] = 0xffff;
@@ -1160,18 +1220,40 @@ void karashi_sh2_reset(struct karashi_sh2 *cpu) {
 	cpu->address_error = false;
 }
 
+void karashi_sh2_start(struct karashi_sh2 *cpu, uint32_t entry, uint32_t stack, uint32_t vectors, uint32_t base) {
+	cpu->pc = entry;
+	cpu->r[15] = stack;
+	cpu->vbr = vectors;
+	cpu->gbr = base;
+	cpu->fault = KARASHI_SH2_FAULT_NONE;
+	cpu->cache_control = 1;
+}
+
 bool karashi_sh2_interrupt_ready(const struct karashi_sh2 *cpu) {
 	unsigned vector;
 	return pending_interrupt(cpu, &vector) > ((cpu->sr & SH2_I) >> 4);
 }
 
-void karashi_sh2_wait(struct karashi_sh2 *cpu, uint64_t target) {
-	if (target <= cpu->cycles) return;
+static void let_pass(struct karashi_sh2 *cpu, uint64_t target) {
+	uint64_t passed = target - cpu->cycles;
+
+	cpu->cycles = target;
+	if (passed < cpu->timer_limit - cpu->timer_debt) {
+		cpu->timer_debt += (uint32_t) passed;
+		return;
+	}
 	flush_timers(cpu);
-	advance_timers(cpu, (unsigned) (target - cpu->cycles));
+	advance_timers(cpu, (unsigned) passed);
 	cpu->timer_limit = timer_limit(cpu);
 	cpu->interrupt_check = true;
-	cpu->cycles = target;
+}
+
+uint64_t karashi_sh2_next_event(const struct karashi_sh2 *cpu) {
+	return cpu->cycles + (cpu->timer_limit > cpu->timer_debt ? cpu->timer_limit - cpu->timer_debt : 0);
+}
+
+void karashi_sh2_wait(struct karashi_sh2 *cpu, uint64_t target) {
+	if (target > cpu->cycles) let_pass(cpu, target);
 }
 
 void karashi_sh2_forget_loops(struct karashi_sh2 *cpu) {
@@ -1231,18 +1313,10 @@ static void back_edge(struct karashi_sh2 *cpu, uint32_t target, uint32_t branch_
 }
 
 void karashi_sh2_skip_idle(struct karashi_sh2 *cpu, uint64_t target) {
-	unsigned vector;
-	uint64_t skipped;
-
 	if (!cpu->idle) return;
 	cpu->idle = false;
-	if (target <= cpu->cycles || pending_interrupt(cpu, &vector) > ((cpu->sr & SH2_I) >> 4)) return;
-	skipped = target - cpu->cycles;
-	cpu->cycles = target;
-	flush_timers(cpu);
-	advance_timers(cpu, (unsigned) skipped);
-	cpu->timer_limit = timer_limit(cpu);
-	cpu->interrupt_check = true;
+	if (cpu->interrupt_check) cpu->interrupt_check = karashi_sh2_interrupt_ready(cpu);
+	if (target > cpu->cycles && !cpu->interrupt_check) let_pass(cpu, target);
 }
 
 void karashi_sh2_set_irl(struct karashi_sh2 *cpu, unsigned level) {
@@ -1259,6 +1333,7 @@ void karashi_sh2_set_irl(struct karashi_sh2 *cpu, unsigned level) {
 static FAST_PATH unsigned execute(struct karashi_sh2 *cpu) {
 	uint16_t opcode;
 	uint32_t instruction_pc;
+	uint32_t code_base;
 	uint32_t delayed_target = cpu->delay_target;
 	bool finish_delay = cpu->delay_pending;
 	unsigned n;
@@ -1304,6 +1379,7 @@ static FAST_PATH unsigned execute(struct karashi_sh2 *cpu) {
 	}
 	n = opcode >> 8 & 15;
 	m = opcode >> 4 & 15;
+	code_base = finish_delay ? delayed_target + 2 : instruction_pc + 4;
 	switch (opcode >> 12) {
 		case 0: cycles = group0(cpu, opcode, n); break;
 		case 1: write32(cpu, cpu->r[n] + (opcode & 15) * 4, cpu->r[m]); cycles = 1; break;
@@ -1314,15 +1390,15 @@ static FAST_PATH unsigned execute(struct karashi_sh2 *cpu) {
 		case 6: cycles = group6(cpu, opcode, n, m); break;
 		case 7: cpu->r[n] += (uint32_t) sign8(opcode); cycles = 1; break;
 		case 8: cycles = group8(cpu, opcode, n); break;
-		case 9: cpu->r[n] = (uint32_t) (int32_t) (int16_t) read16(cpu, instruction_pc + 4 + (opcode & 0xff) * 2); cycles = 1; break;
+		case 9: cpu->r[n] = (uint32_t) (int32_t) (int16_t) read16(cpu, code_base + (opcode & 0xff) * 2); cycles = 1; break;
 		case 10:
 			delay(cpu, instruction_pc + 4 + (uint32_t) (sign12(opcode) * 2));
 			cpu->idle = opcode == 0xaffe && read16(cpu, cpu->pc) == 0x0009;
 			cycles = 2;
 			break;
 		case 11: cpu->pr = instruction_pc + 4; delay(cpu, cpu->pr + (uint32_t) (sign12(opcode) * 2)); cycles = 2; break;
-		case 12: cycles = group12(cpu, opcode, instruction_pc); break;
-		case 13: cpu->r[n] = read32(cpu, ((instruction_pc + 4) & ~3u) + (opcode & 0xff) * 4); cycles = 1; break;
+		case 12: cycles = group12(cpu, opcode, code_base); break;
+		case 13: cpu->r[n] = read32(cpu, (code_base & ~3u) + (opcode & 0xff) * 4); cycles = 1; break;
 		case 14: cpu->r[n] = (uint32_t) sign8(opcode); cycles = 1; break;
 		default: cycles = illegal(cpu); break;
 	}
@@ -1403,6 +1479,7 @@ bool karashi_sh2_save(const struct karashi_sh2 *cpu, struct karashi_state_writer
 	karashi_state_write_u32(writer, cpu->serial_countdown);
 	karashi_state_write_u32(writer, cpu->timer_debt);
 	for (index = 0; index < 8; index++) karashi_state_write_u16(writer, cpu->bus_control[index]);
+	for (index = 0; index < 16; index++) karashi_state_write_u32(writer, cpu->break_control[index]);
 	return karashi_state_write_bytes(writer, cpu->cache_ram, sizeof(cpu->cache_ram));
 }
 
@@ -1467,6 +1544,7 @@ bool karashi_sh2_load(struct karashi_sh2 *cpu, struct karashi_state_reader *read
 	loaded = karashi_state_read_u32(reader, &cpu->serial_countdown) && loaded;
 	loaded = karashi_state_read_u32(reader, &cpu->timer_debt) && loaded;
 	for (index = 0; index < 8; index++) loaded = karashi_state_read_u16(reader, &cpu->bus_control[index]) && loaded;
+	for (index = 0; index < 16; index++) loaded = karashi_state_read_u32(reader, &cpu->break_control[index]) && loaded;
 	loaded = karashi_state_read_bytes(reader, cpu->cache_ram, sizeof(cpu->cache_ram)) && loaded;
 	if (!loaded || fault > KARASHI_SH2_FAULT_ILLEGAL) return false;
 	cpu->sr &= SH2_SR_MASK;
@@ -1485,8 +1563,778 @@ unsigned karashi_sh2_step(struct karashi_sh2 *cpu) {
 	return execute(cpu);
 }
 
-void karashi_sh2_run(struct karashi_sh2 *cpu, uint64_t target) {
-	while (cpu->cycles < target) {
-		if (!execute(cpu) || cpu->idle || cpu->polling) return;
+struct karashi_sh2_calm {
+	uint64_t stores;
+	const struct karashi_sh2 *sleeper;
+	const struct karashi_sh2_watch *watch;
+};
+
+static bool disturbed(struct karashi_sh2_calm *calm, const struct karashi_sh2 *cpu);
+
+#if defined(__GNUC__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define UNLIKELY(condition) __builtin_expect(!!(condition), 0)
+
+static FAST_PATH uint32_t load16(const uint8_t *data) {
+	uint16_t value;
+	memcpy(&value, data, sizeof(value));
+	return __builtin_bswap16(value);
+}
+
+static FAST_PATH uint32_t load32(const uint8_t *data) {
+	uint32_t value;
+	memcpy(&value, data, sizeof(value));
+	return __builtin_bswap32(value);
+}
+
+static FAST_PATH void store16(uint8_t *data, uint32_t value) {
+	uint16_t swapped = __builtin_bswap16((uint16_t) value);
+	memcpy(data, &swapped, sizeof(swapped));
+}
+
+static FAST_PATH void store32(uint8_t *data, uint32_t value) {
+	uint32_t swapped = __builtin_bswap32(value);
+	memcpy(data, &swapped, sizeof(swapped));
+}
+
+static FAST_PATH void overlay(uint8_t *data, uint32_t value, unsigned size) {
+	while (size--) {
+		uint8_t part = (uint8_t) (value >> (size * 8));
+		if (part) *data = part;
+		data++;
 	}
+}
+
+static FAST_PATH bool same_registers(const uint32_t *left, const uint32_t *right) {
+	uint64_t a[2];
+	uint64_t b[2];
+	unsigned index;
+
+	for (index = 0; index < 16; index += 4) {
+		memcpy(a, left + index, sizeof(a));
+		memcpy(b, right + index, sizeof(b));
+		if ((a[0] ^ b[0]) | (a[1] ^ b[1])) return false;
+	}
+	return true;
+}
+
+#define PASTE_(left, right) left##right
+#define PASTE(left, right) PASTE_(left, right)
+#define ROW(prefix, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) \
+	&&prefix##a, &&prefix##b, &&prefix##c, &&prefix##d, &&prefix##e, &&prefix##f, &&prefix##g, &&prefix##h, \
+	&&prefix##i, &&prefix##j, &&prefix##k, &&prefix##l, &&prefix##m, &&prefix##n, &&prefix##o, &&prefix##p
+#define SAME(prefix, a) ROW(prefix, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a)
+#define TABLE(prefix, branch, call) { \
+	ROW(prefix, 00, 00, 02, branch, 04, 05, 06, 07, 08, 09, 0a, call, 0c, 0d, 0e, 0f), \
+	SAME(prefix, 10), \
+	ROW(prefix, 20, 21, 22, 00, 24, 25, 26, 27, 28, 29, 2a, 2b, 2c, 2d, 2e, 2f), \
+	ROW(prefix, 30, 00, 32, 33, 34, 35, 36, 37, 38, 00, 3a, 3b, 3c, 3d, 3e, 3f), \
+	ROW(prefix, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 4f), \
+	SAME(prefix, 50), \
+	ROW(prefix, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 6a, 6b, 6c, 6d, 6e, 6f), \
+	SAME(prefix, 70), SAME(prefix, 80), SAME(prefix, 90), SAME(prefix, a0), SAME(prefix, b0), \
+	SAME(prefix, c0), SAME(prefix, d0), SAME(prefix, e0), SAME(prefix, 00) \
+}
+
+#define DECODE() do { \
+	n = opcode >> 8 & 15; \
+	m = opcode >> 4 & 15; \
+	ahead = load16(code + ((pc + 2) & code_mask)); \
+} while (0)
+#define FETCH() do { \
+	opcode = load16(code + (pc & code_mask)); \
+	DECODE(); \
+} while (0)
+#define FOLLOW() do { \
+	opcode = ahead; \
+	DECODE(); \
+} while (0)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#define DISPATCH(table) goto *table[(opcode >> 8 & 0xf0) | (opcode & 15)]
+
+#define AREA(address) const struct karashi_sh2_area *area = cpu->area + ((address) >> 24)
+#define READ8(result, where) do { \
+	uint32_t address_ = (where); \
+	AREA(address_); \
+	if (UNLIKELY(!area->base)) goto SLOW; \
+	result = area->base[address_ & area->mask]; \
+} while (0)
+#define READ16(result, where) do { \
+	uint32_t address_ = (where); \
+	AREA(address_); \
+	if (UNLIKELY(!area->base || (address_ & 1))) goto SLOW; \
+	result = load16(area->base + (address_ & area->mask)); \
+} while (0)
+#define READ32(result, where) do { \
+	uint32_t address_ = (where); \
+	AREA(address_); \
+	if (UNLIKELY(!area->base || (address_ & 3))) goto SLOW; \
+	result = load32(area->base + (address_ & area->mask)); \
+} while (0)
+#define READ_CODE16(result, where) result = load16(code + ((where) & code_mask))
+#define READ_CODE32(result, where) result = load32(code + ((where) & code_mask))
+#define WRITE(where, value_, align, plain, size) do { \
+	uint32_t address_ = (where); \
+	uint32_t stored_ = (value_); \
+	AREA(address_); \
+	uint8_t *data_ = area->base + (address_ & area->mask); \
+	if (UNLIKELY(address_ & (align))) goto SLOW; \
+	if (UNLIKELY(area->marks != NULL) && area->marks[(address_ & area->mask) >> KARASHI_SH2_GRANULE_SHIFT]) goto SLOW; \
+	if (area->store == KARASHI_SH2_STORE_PLAIN) plain; \
+	else if (area->store == KARASHI_SH2_STORE_OVERLAY) { \
+		if ((size) == 1 || (address_ & 0x20000)) overlay(data_, stored_, size); \
+		else plain; \
+	} else goto SLOW; \
+	cpu->stores++; \
+} while (0)
+#define WRITE8(where, value_) WRITE(where, value_, 0, *data_ = (uint8_t) stored_, 1)
+#define WRITE16(where, value_) WRITE(where, value_, 1, store16(data_, stored_), 2)
+#define WRITE32(where, value_) WRITE(where, value_, 3, store32(data_, stored_), 4)
+
+static bool enter_code(const struct karashi_sh2 *cpu, uint32_t pc, const uint8_t **code, uint32_t *mask) {
+	const struct karashi_sh2_area *area = cpu->area + (pc >> 24);
+
+	if (pc & 1) return false;
+	*code = area->base;
+	*mask = area->mask;
+	if (!*code && (pc & 0xdfffffff) < 0x4000 && cpu->bus.boot) {
+		*code = cpu->bus.boot;
+		*mask = cpu->bus.boot_mask;
+	}
+	return *code != NULL && *mask >= 3;
+}
+
+#define PROLONG() do { \
+	spare -= KARASHI_SH2_QUANTUM; \
+	left += KARASHI_SH2_QUANTUM; \
+	start += KARASHI_SH2_QUANTUM; \
+	*end += KARASHI_SH2_QUANTUM; \
+} while (0)
+
+static bool run_mapped(struct karashi_sh2 *cpu, uint64_t *end, struct karashi_sh2_calm *calm, uint64_t horizon) {
+	static const void *const normal[256] = TABLE(plain_, 03, 0b);
+	static const void *const slot[256] = TABLE(slot_, 00, 00);
+	uint32_t *const r = cpu->r;
+	uint32_t pc = cpu->pc;
+	uint32_t t;
+	uint32_t after = 0;
+	uint32_t value;
+	uint32_t code_mask;
+	const uint8_t *code;
+	uint32_t opcode;
+	uint32_t ahead;
+	unsigned n;
+	unsigned m;
+	int32_t left;
+	int32_t start;
+	uint32_t timer = cpu->timer_limit - cpu->timer_debt;
+	uint64_t room = *end - cpu->cycles;
+	uint64_t spare = horizon > *end && !cpu->yield ? horizon - *end : 0;
+
+	if (cpu->timer_debt >= cpu->timer_limit || !enter_code(cpu, pc, &code, &code_mask)) return false;
+	if (room >= timer) {
+		room = timer;
+		spare = 0;
+	} else if (spare > timer - room) spare = timer - room;
+	left = start = (int32_t) (room < 0x100000 ? room : 0x100000);
+	t = cpu->sr & SH2_T;
+	cpu->sr &= ~(uint32_t) SH2_T;
+	FETCH();
+	if (cpu->delay_pending) {
+		cpu->delay_pending = false;
+		after = cpu->delay_target;
+		DISPATCH(slot);
+	}
+	DISPATCH(normal);
+
+#define OP(name) PASTE(plain_, name)
+#define SLOW plain_slow
+#define CODE_BASE (pc + 4)
+#define NEAR_CODE() do { } while (0)
+#define NEXT(cost) do { \
+	left -= (cost); \
+	pc += 2; \
+	if (UNLIKELY(left <= 0)) goto expired; \
+	FOLLOW(); \
+	DISPATCH(normal); \
+} while (0)
+#define JUMP(where) do { \
+	value = (where); \
+	left -= 3; \
+	opcode = pc; \
+	pc = value; \
+	goto jumped; \
+} while (0)
+#define NOT_TAKEN do { } while (0)
+#define BRANCH(where) do { \
+	after = (where); \
+	goto delayed; \
+} while (0)
+#define BRANCH_CALL(where) do { \
+	after = (where); \
+	cpu->pr = pc + 4; \
+	goto delayed; \
+} while (0)
+#include "sh2_ops.inc"
+plain_03:
+	if (m == 0) BRANCH_CALL(pc + 4 + r[n]);
+	if (m == 2) BRANCH(pc + 4 + r[n]);
+	goto plain_slow;
+plain_0b:
+	if (opcode == 0x000b) BRANCH(cpu->pr);
+	goto plain_slow;
+plain_a0:
+	if (opcode == 0xaffe) goto plain_slow;
+	BRANCH(pc + 4 + (uint32_t) (sign12(opcode) * 2));
+plain_b0:
+	BRANCH_CALL(pc + 4 + (uint32_t) (sign12(opcode) * 2));
+#undef OP
+#undef SLOW
+#undef CODE_BASE
+#undef NEAR_CODE
+#undef NEXT
+#undef JUMP
+#undef NOT_TAKEN
+#undef BRANCH
+#undef BRANCH_CALL
+
+delayed:
+	left -= 2;
+	pc += 2;
+	while (UNLIKELY(left <= 0)) {
+		if (spare < KARASHI_SH2_QUANTUM || disturbed(calm, cpu)) {
+			cpu->delay_pending = true;
+			cpu->delay_target = after;
+			goto leave;
+		}
+		PROLONG();
+	}
+	FOLLOW();
+	DISPATCH(slot);
+
+#define OP(name) PASTE(slot_, name)
+#define SLOW slot_slow
+#define CODE_BASE (after + 2)
+#define NEAR_CODE() do { if ((after ^ pc) >> 24) goto slot_slow; } while (0)
+#define NEXT(cost) do { \
+	left -= (cost); \
+	goto landed; \
+} while (0)
+#define JUMP(where) goto slot_slow
+#define NOT_TAKEN goto slot_slow
+#define BRANCH(where) goto slot_slow
+#define BRANCH_CALL(where) goto slot_slow
+#include "sh2_ops.inc"
+slot_a0:
+slot_b0:
+	goto slot_slow;
+
+landed:
+	opcode = pc;
+	pc = after;
+	if (opcode - pc - 1 < 48) {
+		opcode -= 2;
+		goto back;
+	}
+	if (UNLIKELY((opcode ^ pc) >> 24) && !enter_code(cpu, pc, &code, &code_mask)) goto leave;
+	if (UNLIKELY(left <= 0)) goto expired;
+	FETCH();
+	DISPATCH(normal);
+
+jumped:
+	if (opcode - pc - 1 < 48) goto back;
+	if (UNLIKELY((opcode ^ pc) >> 24) && !enter_code(cpu, pc, &code, &code_mask)) goto leave;
+	if (UNLIKELY(left <= 0)) goto expired;
+	FETCH();
+	DISPATCH(normal);
+
+back:
+	value = cpu->sr | t;
+	if (cpu->poll_pc == pc) {
+		uint32_t first;
+		if (cpu->stores == cpu->poll_stores && value == cpu->poll_sr && same_registers(r, cpu->poll_regs)) {
+			cpu->polling = true;
+			goto leave;
+		}
+		first = load16(code + (pc & code_mask));
+		if (cpu->delay_loop_pc == pc || first == 0x0009 || (first & 0xf0ff) == 0x4010) {
+			cpu->pc = pc;
+			cpu->sr |= t;
+			cpu->cycles += (uint32_t) (start - left);
+			cpu->timer_debt += (uint32_t) (start - left);
+			if (cpu->timer_debt >= cpu->timer_limit) flush_timers(cpu);
+			back_edge(cpu, pc, opcode);
+			return true;
+		}
+	}
+	cpu->poll_pc = pc;
+	cpu->poll_sr = value;
+	cpu->poll_stores = cpu->stores;
+	memcpy(cpu->poll_regs, r, sizeof(cpu->poll_regs));
+	if (UNLIKELY(left <= 0)) goto expired;
+	FETCH();
+	DISPATCH(normal);
+
+expired:
+	while (left <= 0) {
+		if (spare < KARASHI_SH2_QUANTUM || disturbed(calm, cpu)) goto leave;
+		PROLONG();
+	}
+	FETCH();
+	DISPATCH(normal);
+
+slot_slow:
+	cpu->delay_pending = true;
+	cpu->delay_target = after;
+plain_slow:
+	cpu->pc = pc;
+	cpu->sr |= t;
+	cpu->cycles += (uint32_t) (start - left);
+	cpu->timer_debt += (uint32_t) (start - left);
+	return false;
+
+leave:
+	cpu->pc = pc;
+	cpu->sr |= t;
+	cpu->cycles += (uint32_t) (start - left);
+	cpu->timer_debt += (uint32_t) (start - left);
+	if (cpu->timer_debt >= cpu->timer_limit) flush_timers(cpu);
+	return true;
+}
+
+#undef OP
+#undef SLOW
+#undef CODE_BASE
+#undef NEAR_CODE
+#undef NEXT
+#undef JUMP
+#undef NOT_TAKEN
+#undef BRANCH
+#undef BRANCH_CALL
+#pragma GCC diagnostic pop
+
+static FAST_PATH bool settled(struct karashi_sh2 *cpu) {
+	if (cpu->fault != KARASHI_SH2_FAULT_NONE || cpu->stopped) return false;
+	if (cpu->interrupt_check) cpu->interrupt_check = karashi_sh2_interrupt_ready(cpu);
+	return !cpu->interrupt_check;
+}
+#else
+static bool run_mapped(struct karashi_sh2 *cpu, uint64_t *end, struct karashi_sh2_calm *calm, uint64_t horizon) {
+	(void) cpu;
+	(void) end;
+	(void) calm;
+	(void) horizon;
+	return false;
+}
+
+static bool settled(const struct karashi_sh2 *cpu) {
+	(void) cpu;
+	return false;
+}
+#endif
+
+static bool timeless(uint32_t address, uint32_t size) {
+	return address >= 0xffffff00 && size > 1;
+}
+
+static bool divider(uint32_t address, uint32_t size) {
+	return on_chip(address) && size == 4 && (address & 0x1c0) == 0x100;
+}
+
+static bool outside(uint32_t address) {
+	return !on_chip(address) && !cache_data(address) && !cache_control_area(address) && (address >> 29) != 7;
+}
+
+static uint64_t enter_bus(
+	struct karashi_sh2 *cpu, const struct karashi_sh2_jit_frame *frame, int32_t left
+) {
+	uint64_t before = cpu->cycles;
+
+	left += (int32_t) frame->kick;
+	if (frame->paired) cpu->cycles = frame->base + (uint64_t) (int64_t) (frame->quantum - left);
+	else cpu->cycles += (uint32_t) (frame->start - left);
+	return before;
+}
+
+static uint64_t leave_bus(
+	struct karashi_sh2 *cpu, struct karashi_sh2_jit_frame *frame, uint32_t value, bool attention
+) {
+	uint64_t flags = 1;
+
+	if (frame->sleeper && frame->sleeper->interrupt_check) attention = true;
+	if (frame->paired && frame->lane[frame->turn ^ 1].cpu->interrupt_check) attention = true;
+	if (cpu->yield || cpu->interrupt_check || cpu->address_error || frame->generation != karashi_sh2_jit_generation(cpu->jit)) attention = true;
+	if (attention && !frame->kick) {
+		frame->kick = KARASHI_SH2_JIT_KICK;
+		flags |= KARASHI_SH2_JIT_KICK;
+	}
+	return flags << 32 | value;
+}
+
+static uint64_t translated_read(
+	struct karashi_sh2 *cpu, uint32_t address, uint32_t unused, uint32_t size, struct karashi_sh2_jit_frame *frame, int32_t left
+) {
+	uint64_t before;
+	uint32_t value;
+
+	(void) unused;
+	if (timeless(address, size)) {
+		value = io_register(cpu, address & 0x1fc);
+		if (size == 2) value = (uint32_t) (int32_t) (int16_t) (value >> (address & 2 ? 0 : 16));
+		return leave_bus(cpu, frame, value, false);
+	}
+	if (!outside(address)) return 0;
+	before = enter_bus(cpu, frame, left);
+	if (size == 1) value = (uint32_t) (int32_t) (int8_t) read8(cpu, address);
+	else if (size == 2) value = (uint32_t) (int32_t) (int16_t) read16(cpu, address);
+	else value = read32(cpu, address);
+	cpu->cycles = before;
+	return leave_bus(cpu, frame, value, false);
+}
+
+static uint64_t translated_write(
+	struct karashi_sh2 *cpu, uint32_t address, uint32_t value, uint32_t size, struct karashi_sh2_jit_frame *frame, int32_t left
+) {
+	uint64_t before;
+
+	if (divider(address, size)) {
+		cpu->stores++;
+		io_write_long(cpu, address & 0x1ff, value);
+		if ((cpu->divide_control & (DVCR_OVF | DVCR_OVFIE)) == (DVCR_OVF | DVCR_OVFIE)) cpu->interrupt_check = true;
+		return leave_bus(cpu, frame, 0, false);
+	}
+	if (address >= 0xffffff40 && address < 0xffffff80) {
+		cpu->stores++;
+		io_store(cpu, address & 0x1ff, size, value);
+		return leave_bus(cpu, frame, 0, false);
+	}
+	if (!outside(address)) return 0;
+	before = enter_bus(cpu, frame, left);
+	if (size == 1) write8(cpu, address, (uint8_t) value);
+	else if (size == 2) write16(cpu, address, (uint16_t) value);
+	else write32(cpu, address, value);
+	cpu->cycles = before;
+	return leave_bus(cpu, frame, 0, (address & 0x3f0) != 0x20 && (address & 0x3ff) < 0x100);
+}
+
+struct karashi_sh2_jit *karashi_sh2_recompiler(void) {
+	return karashi_sh2_jit_open(translated_read, translated_write);
+}
+
+static const uint32_t steady_zero;
+
+bool karashi_sh2_watch_changed(const struct karashi_sh2_watch *watch) {
+	return *watch->word[0] != watch->seen[0] || *watch->word[1] != watch->seen[1] || *watch->word[2] != watch->seen[2]
+	       || *watch->word[3] != watch->seen[3];
+}
+
+static bool watch_read(
+	const struct karashi_sh2 *cpu, struct karashi_sh2_watch *watch, unsigned *count, uint32_t address, unsigned size, uint32_t *value
+) {
+	const struct karashi_sh2_area *area = cpu->area + (address >> 24);
+	const uint8_t *data;
+	const uint32_t *word;
+	unsigned index;
+
+	if (address & (size - 1)) return false;
+	if (area->base) {
+		data = area->base + (address & area->mask);
+		if (size == 1) *value = (uint32_t) (int32_t) (int8_t) *data;
+		else if (size == 2) *value = (uint32_t) (int32_t) (int16_t) (data[0] << 8 | data[1]);
+		else *value = (uint32_t) data[0] << 24 | (uint32_t) data[1] << 16 | (uint32_t) data[2] << 8 | data[3];
+	} else {
+		uint16_t part;
+		if (size == 4 || address >> 29 > 1 || !cpu->bus.steady) return false;
+		data = cpu->bus.steady(cpu->bus.context, external(address) & ~1u);
+		if (!data) return false;
+		memcpy(&part, data, sizeof(part));
+		*value = size == 2 ? (uint32_t) (int32_t) (int16_t) part
+		                   : (uint32_t) (int32_t) (int8_t) (address & 1 ? part : part >> 8);
+	}
+	word = (const uint32_t *) ((uintptr_t) data & ~(uintptr_t) 3);
+	for (index = 0; index < *count; index++) {
+		if (watch->word[index] == word) return true;
+	}
+	if (*count == KARASHI_SH2_WATCHES) return false;
+	watch->word[*count] = word;
+	watch->seen[(*count)++] = *word;
+	return true;
+}
+
+bool karashi_sh2_watch_loop(const struct karashi_sh2 *cpu, struct karashi_sh2_watch *watch) {
+	const struct karashi_sh2_area *area = cpu->area + (cpu->pc >> 24);
+	const uint32_t head = cpu->pc;
+	uint32_t r[16];
+	uint32_t pc = head;
+	uint32_t t = cpu->sr & SH2_T;
+	unsigned count = 0;
+	unsigned steps;
+	uint32_t resume = 0;
+	bool slot = false;
+
+	if (!area->base || (pc & 1) || cpu->delay_pending) return false;
+	memcpy(r, cpu->r, sizeof(r));
+	watch->loop = 0;
+	for (steps = 0; steps < 16; steps++) {
+		const uint8_t *code = area->base + (pc & area->mask);
+		uint32_t opcode = (uint32_t) (code[0] << 8 | code[1]);
+		unsigned n = opcode >> 8 & 15;
+		unsigned m = opcode >> 4 & 15;
+		unsigned d = opcode & 15;
+		uint32_t near = pc + 4 + (uint32_t) (sign8(opcode) * 2);
+		uint32_t code_base = slot ? resume + 2 : pc + 4;
+		bool ends = slot;
+		bool jumps = false;
+		if ((pc ^ head) >> 24) return false;
+		watch->loop++;
+		switch (opcode >> 12) {
+			case 0:
+				if (opcode != 0x0009) return false;
+				break;
+			case 2:
+				if (d == 8) t = !(r[n] & r[m]);
+				else if (d == 9) r[n] &= r[m];
+				else return false;
+				break;
+			case 3:
+				if (d == 0) t = r[n] == r[m];
+				else if (d == 2) t = r[n] >= r[m];
+				else if (d == 3) t = (int32_t) r[n] >= (int32_t) r[m];
+				else if (d == 6) t = r[n] > r[m];
+				else if (d == 7) t = (int32_t) r[n] > (int32_t) r[m];
+				else return false;
+				break;
+			case 4:
+				if ((opcode & 0xff) == 0x11) t = (int32_t) r[n] >= 0;
+				else if ((opcode & 0xff) == 0x15) t = (int32_t) r[n] > 0;
+				else return false;
+				break;
+			case 5:
+				if (!watch_read(cpu, watch, &count, r[m] + d * 4, 4, &r[n])) return false;
+				break;
+			case 6:
+				if (d <= 2) {
+					if (!watch_read(cpu, watch, &count, r[m], 1u << d, &r[n])) return false;
+				} else if (d == 3) r[n] = r[m];
+				else if (d == 12) r[n] = r[m] & 0xff;
+				else if (d == 13) r[n] = r[m] & 0xffff;
+				else if (d == 14) r[n] = (uint32_t) (int32_t) (int8_t) r[m];
+				else if (d == 15) r[n] = (uint32_t) (int32_t) (int16_t) r[m];
+				else return false;
+				break;
+			case 8:
+				if (n == 4 || n == 5) {
+					if (!watch_read(cpu, watch, &count, r[m] + (d << (n - 4)), 1u << (n - 4), &r[0])) return false;
+				} else if (n == 8) t = r[0] == (uint32_t) sign8(opcode);
+				else if (slot) return false;
+				else if (n == 9 || n == 11) {
+					if (t == (n == 9)) {
+						watch->loop += 2;
+						resume = near;
+						jumps = ends = true;
+					}
+				} else if (n == 13 || n == 15) {
+					if (t == (n == 13)) {
+						watch->loop++;
+						resume = near;
+						jumps = true;
+					}
+				} else return false;
+				break;
+			case 9:
+				if (!watch_read(cpu, watch, &count, code_base + (opcode & 0xff) * 2, 2, &r[n])) return false;
+				break;
+			case 10:
+				if (slot) return false;
+				watch->loop++;
+				resume = pc + 4 + (uint32_t) (sign12(opcode) * 2);
+				jumps = true;
+				break;
+			case 12:
+				if (n >= 4 && n <= 6) {
+					if (!watch_read(cpu, watch, &count, cpu->gbr + ((opcode & 0xff) << (n - 4)), 1u << (n - 4), &r[0])) return false;
+				} else if (n == 8) t = !(r[0] & (opcode & 0xff));
+				else if (n == 9) r[0] &= opcode & 0xff;
+				else return false;
+				break;
+			case 13:
+				if (!watch_read(cpu, watch, &count, (code_base & ~3u) + (opcode & 0xff) * 4, 4, &r[n])) return false;
+				break;
+			case 14: r[n] = (uint32_t) sign8(opcode); break;
+			default: return false;
+		}
+		pc += 2;
+		slot = jumps && !ends;
+		if (ends) {
+			if (resume != head) return false;
+			while (count < KARASHI_SH2_WATCHES) {
+				watch->word[count] = &steady_zero;
+				watch->seen[count++] = 0;
+			}
+			return watch->loop <= KARASHI_SH2_QUANTUM;
+		}
+	}
+	return false;
+}
+
+static bool disturbed(struct karashi_sh2_calm *calm, const struct karashi_sh2 *cpu) {
+	if (cpu->yield) return true;
+	if (cpu->stores == calm->stores) return false;
+	if (!calm->watch || calm->sleeper->interrupt_check || karashi_sh2_watch_changed(calm->watch)) return true;
+	calm->stores = cpu->stores;
+	return false;
+}
+
+static const void *translated(struct karashi_sh2 *cpu) {
+	return cpu->delay_pending ? karashi_sh2_jit_find_slot(cpu->jit, cpu) : karashi_sh2_jit_find(cpu->jit, cpu, cpu->pc, NULL);
+}
+
+static bool returned(struct karashi_sh2 *cpu, const struct karashi_sh2_jit_frame *frame) {
+	switch (frame->reason) {
+		case KARASHI_SH2_JIT_SLOW: return false;
+		case KARASHI_SH2_JIT_SLOW_DELAY:
+		case KARASHI_SH2_JIT_LEAVE_DELAY:
+			cpu->delay_pending = true;
+			cpu->delay_target = frame->after;
+			if (frame->reason == KARASHI_SH2_JIT_SLOW_DELAY) return false;
+			break;
+		case KARASHI_SH2_JIT_POLL: cpu->polling = true; break;
+		default: break;
+	}
+	if (cpu->timer_debt >= cpu->timer_limit) flush_timers(cpu);
+	if (frame->reason == KARASHI_SH2_JIT_EDGE) back_edge(cpu, frame->pc, frame->branch);
+	return true;
+}
+
+static void spent(struct karashi_sh2 *cpu, uint32_t cycles) {
+	cpu->cycles += cycles;
+	cpu->timer_debt += cycles;
+}
+
+static bool run_translated(struct karashi_sh2 *cpu, uint64_t *end, struct karashi_sh2_calm *calm, uint64_t horizon) {
+	struct karashi_sh2_jit_frame frame;
+	const void *code;
+	uint32_t timer = cpu->timer_limit - cpu->timer_debt;
+	uint64_t room = *end - cpu->cycles;
+	uint64_t spare = horizon > *end && !cpu->yield ? horizon - *end : 0;
+
+	if (cpu->timer_debt >= cpu->timer_limit) return false;
+	code = translated(cpu);
+	if (!code) return run_mapped(cpu, end, calm, horizon);
+	cpu->delay_pending = false;
+	if (room >= timer) {
+		room = timer;
+		spare = 0;
+	} else if (spare > timer - room) spare = timer - room;
+	if (calm->watch && calm->sleeper->interrupt_check) spare = 0;
+	frame.paired = 0;
+	frame.kick = 0;
+	frame.after = cpu->delay_target;
+	frame.stores = calm->stores;
+	frame.sleeper = calm->watch ? calm->sleeper : NULL;
+	if (calm->watch) {
+		memcpy(frame.watch, calm->watch->word, sizeof(frame.watch));
+		memcpy(frame.seen, calm->watch->seen, sizeof(frame.seen));
+	}
+	frame.end = *end;
+	frame.left = frame.start = (int32_t) (room < 0x100000 ? room : 0x100000);
+	frame.spare = (int32_t) (spare < 0x100000 ? spare : 0x100000);
+	for (;;) {
+		frame.site = NULL;
+		frame.generation = karashi_sh2_jit_generation(cpu->jit);
+		karashi_sh2_jit_enter(cpu->jit, cpu, code, &frame);
+		spent(cpu, (uint32_t) (frame.start - frame.left));
+		cpu->pc = frame.pc;
+		calm->stores = frame.stores;
+		*end = frame.end;
+		if (frame.reason != KARASHI_SH2_JIT_MISS) return returned(cpu, &frame);
+		code = karashi_sh2_jit_find(cpu->jit, cpu, frame.pc, frame.site);
+		if (!code || frame.kick) return true;
+		frame.start = frame.left;
+	}
+}
+
+bool karashi_sh2_run_pair(struct karashi_sh2 *cpus, unsigned *turn, uint64_t *quantum, uint64_t limit) {
+	struct karashi_sh2_jit_frame frame;
+	const uint64_t base = *quantum;
+	unsigned generation;
+	unsigned index;
+
+	if (!cpus[0].jit) return false;
+	for (index = 0; index < 2; index++) {
+		struct karashi_sh2 *cpu = &cpus[index];
+		uint64_t event = karashi_sh2_next_event(cpu);
+		if (event < limit + 16) limit = event > 16 ? event - 16 : 0;
+		if (base >= limit || !settled(cpu)) return false;
+	}
+	do {
+		generation = karashi_sh2_jit_generation(cpus[0].jit);
+		for (index = 0; index < 2; index++) {
+			frame.lane[index].resume = translated(&cpus[index]);
+			if (!frame.lane[index].resume) return false;
+		}
+	} while (generation != karashi_sh2_jit_generation(cpus[0].jit));
+	for (index = 0; index < 2; index++) {
+		struct karashi_sh2 *cpu = &cpus[index];
+		struct karashi_sh2_jit_lane *lane = &frame.lane[index];
+		lane->cpu = cpu;
+		lane->pc = cpu->pc;
+		lane->after = cpu->delay_target;
+		lane->delay = cpu->delay_pending;
+		lane->truth = cpu->sr & SH2_T;
+		lane->cycles = (int32_t) (cpu->cycles - base);
+	}
+	cpus[*turn ^ 1].sr &= ~(uint32_t) SH2_T;
+	frame.paired = 1;
+	frame.sleeper = NULL;
+	frame.kick = 0;
+	frame.base = base;
+	frame.generation = generation;
+	frame.turn = *turn;
+	frame.quantum = 0;
+	frame.limit = (int32_t) (limit - base < 0x100000 ? limit - base : 0x100000);
+	frame.after = cpus[*turn].delay_target;
+	frame.site = NULL;
+	frame.spare = 0;
+	frame.left = -frame.lane[*turn].cycles;
+	cpus[*turn].delay_pending = false;
+	karashi_sh2_jit_enter(cpus[*turn].jit, &cpus[*turn], frame.lane[*turn].resume, &frame);
+	*turn = frame.turn;
+	*quantum = base + (uint32_t) frame.quantum;
+	index = frame.turn ^ 1;
+	spent(&cpus[index], (uint32_t) (frame.lane[index].cycles - (int32_t) (cpus[index].cycles - base)));
+	cpus[index].pc = frame.lane[index].pc;
+	cpus[index].sr |= frame.lane[index].truth;
+	cpus[index].delay_pending = frame.lane[index].delay != 0;
+	cpus[index].delay_target = frame.lane[index].after;
+	index ^= 1;
+	spent(&cpus[index], (uint32_t) (frame.quantum - frame.left - (int32_t) (cpus[index].cycles - base)));
+	cpus[index].pc = frame.pc;
+	cpus[index].delay_pending = false;
+	if (frame.reason == KARASHI_SH2_JIT_MISS) karashi_sh2_jit_find(cpus[index].jit, &cpus[index], frame.pc, frame.site);
+	else if (!returned(&cpus[index], &frame)) execute(&cpus[index]);
+	return true;
+}
+
+uint64_t karashi_sh2_run_until(
+	struct karashi_sh2 *cpu, uint64_t end, uint64_t horizon, const struct karashi_sh2 *sleeper, const struct karashi_sh2_watch *watch
+) {
+	struct karashi_sh2_calm calm = {cpu->stores, sleeper, watch};
+
+	for (;;) {
+		while (cpu->cycles < end) {
+			if (settled(cpu)
+			    && (cpu->jit ? run_translated(cpu, &end, &calm, horizon) : run_mapped(cpu, &end, &calm, horizon))) {
+				if (cpu->idle || cpu->polling) return end;
+				continue;
+			}
+			if (!execute(cpu) || cpu->idle || cpu->polling) return end;
+		}
+		if (end + KARASHI_SH2_QUANTUM > horizon || disturbed(&calm, cpu)) return end;
+		end += KARASHI_SH2_QUANTUM;
+	}
+}
+
+void karashi_sh2_run(struct karashi_sh2 *cpu, uint64_t target) {
+	karashi_sh2_run_until(cpu, target, target, NULL, NULL);
 }

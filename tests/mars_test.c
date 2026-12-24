@@ -182,11 +182,37 @@ static void test_state(void) {
 	assert(restored.cpu[1].bus.direct[0x04] == restored.frame[restored.display ^ 1]);
 }
 
+static void test_start_without_firmware(void) {
+	setup();
+	put32(rom, 0x3d4, 0x00000800);
+	put32(rom, 0x3d8, 0x00000100);
+	put32(rom, 0x3dc, 0x00000010);
+	put32(rom, 0x3e0, 0x06000100);
+	put32(rom, 0x3e4, 0x06000108);
+	put32(rom, 0x3e8, 0x06000000);
+	put32(rom, 0x3ec, 0x06000200);
+	put16(rom, 0x18e, 0xbeef);
+	put32(rom, 0x800, 0xaffe0009);
+	put32(rom, 0x808, 0xaffe0009);
+	karashi_mars_set_boot(&mars, NULL, NULL, 0, NULL, 0);
+	karashi_mars_reset(&mars, false);
+	karashi_mars_write16(&mars, 0xa15100, 0x0003);
+	assert(karashi_mars_read16(&mars, 0x000004) == 0x0088 && karashi_mars_read16(&mars, 0x000006) == 0x0200);
+	assert(karashi_mars_read16(&mars, 0x0000c0) != 0xffff && karashi_mars_read16(&mars, 0x0000d4) != 0xffff);
+	assert(karashi_mars_read16(&mars, 0xa15120) == 0x4d5f && karashi_mars_read16(&mars, 0xa15122) == 0x4f4b);
+	assert(karashi_mars_read16(&mars, 0xa15124) == 0x535f && karashi_mars_read16(&mars, 0xa15128) == 0xbeef);
+	assert(memcmp(mars.sdram + 0x100, rom + 0x800, 16) == 0);
+	karashi_mars_run(&mars, 2000);
+	assert(mars.cpu[0].pc >= 0x06000100 && mars.cpu[0].pc < 0x06000104 && mars.cpu[0].r[15] == 0x06040000);
+	assert(mars.cpu[1].pc >= 0x06000108 && mars.cpu[1].pc < 0x0600010c && mars.cpu[1].vbr == 0x06000200);
+}
+
 int main(void) {
 	test_boot_and_communication();
+	test_start_without_firmware();
 	test_frame_buffer();
 	test_fifo_and_pwm();
 	test_state();
-	puts("32X boot, communication, interrupts, frame buffers, priority, fill, FIFO DMA, PWM and state: pass");
+	puts("32X boot with and without firmware, communication, interrupts, frame buffers, priority, fill, FIFO DMA, PWM and state: pass");
 	return 0;
 }

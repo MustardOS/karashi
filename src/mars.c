@@ -1,4 +1,5 @@
 #include "mars.h"
+#include "sh2jit.h"
 
 #include <string.h>
 
@@ -24,7 +25,13 @@ enum {
 	MODE_PRIORITY = 0x0080,
 	MODE_240 = 0x0040,
 	PWM_RTP = 0x0080,
-	QUANTUM = 24
+	HBLANK_START = 2640,
+	REFRESH_LENGTH = 94,
+	LINE_LENGTH = 3420,
+	VECTOR_ROUTINES = 0xc0,
+	HEADER_CHECKSUM = 0x18e,
+	HEADER_PROGRAM = 0x3d4,
+	HEADER_END = 0x3f0
 };
 
 static bool running(const struct karashi_mars *mars) {
@@ -194,7 +201,12 @@ static bool vblank(const struct karashi_mars *mars) {
 static bool hblank(const struct karashi_mars *mars, uint64_t cycles) {
 	uint64_t mclk = cycles * 7 / 3;
 	uint64_t offset = mclk > mars->line_start ? mclk - mars->line_start : 0;
-	return offset >= 2640 && offset < 3420;
+	return offset >= HBLANK_START && offset < LINE_LENGTH;
+}
+
+static bool refreshing(const struct karashi_mars *mars, uint64_t cycles) {
+	uint64_t mclk = cycles * 7 / 3;
+	return mclk >= mars->line_start + HBLANK_START && mclk < mars->line_start + HBLANK_START + REFRESH_LENGTH;
 }
 
 static uint16_t vdp_read(const struct karashi_mars *mars, unsigned offset, uint64_t cycles) {
@@ -211,6 +223,7 @@ static uint16_t vdp_read(const struct karashi_mars *mars, unsigned offset, uint6
 			if (vblank(mars)) value |= 0x8000;
 			if (hblank(mars, cycles)) value |= 0x4000;
 			if ((value & 0xc000) || !(mars->bitmap_mode & 3)) value |= 0x2000;
+			if (refreshing(mars, cycles)) value |= 2;
 			return value;
 		default: return 0;
 	}
@@ -222,6 +235,7 @@ static void bind_frame_reads(struct karashi_mars *mars) {
 	for (index = 0; index < 2; index++) {
 		mars->cpu[index].bus.direct[0x04] = mars->frame[mars->display ^ 1];
 		mars->cpu[index].bus.direct_mask[0x04] = KARASHI_MARS_FRAME_SIZE - 1;
+		karashi_sh2_bind_region(&mars->cpu[index], 0x04);
 	}
 }
 
@@ -292,17 +306,48 @@ static void comm_write(struct karashi_mars *mars, unsigned offset, uint16_t valu
 	*word = (uint16_t) ((*word & ~lanes) | (value & lanes));
 }
 
+static uint32_t get32(const uint8_t *data, uint32_t offset) {
+	return (uint32_t) get16(data, offset) << 16 | get16(data, offset + 2);
+}
+
+static void start_cartridge(struct karashi_mars *mars) {
+	static const uint16_t ready[4] = {0x4d5f, 0x4f4b, 0x535f, 0x4f4b};
+	static const uint32_t stacks[2] = {0x06040000, 0x0603f800};
+	const uint8_t *header = mars->rom + HEADER_PROGRAM;
+	uint32_t source;
+	uint32_t target;
+	uint32_t length;
+	unsigned index;
+
+	if (mars->rom_size < HEADER_END) return;
+	source = get32(header, 0);
+	target = get32(header, 4) & (KARASHI_MARS_SDRAM_SIZE - 1);
+	length = get32(header, 8);
+	if (source > mars->rom_size) source = (uint32_t) mars->rom_size;
+	if (length > mars->rom_size - source) length = (uint32_t) mars->rom_size - source;
+	if (length > KARASHI_MARS_SDRAM_SIZE - target) length = KARASHI_MARS_SDRAM_SIZE - target;
+	memset(mars->sdram, 0, sizeof(mars->sdram));
+	memcpy(mars->sdram + target, mars->rom + source, length);
+	for (index = 0; index < 2; index++) {
+		karashi_sh2_start(&mars->cpu[index], get32(header, 12 + index * 4), stacks[index], get32(header, 20 + index * 4), 0x20004000);
+	}
+	for (index = 0; index < 4; index++) comm_write(mars, 0x120 + index * 2, ready[index], 0xffff);
+	comm_write(mars, 0x128, get16(mars->rom, HEADER_CHECKSUM), 0xffff);
+}
+
 static void sh2_reset(struct karashi_mars *mars) {
 	unsigned index;
 	uint64_t cycles = mars->clock * 3 / 7;
 
 	for (index = 0; index < 2; index++) {
 		karashi_sh2_reset(&mars->cpu[index]);
+		mars->port[index].sleeping = mars->port[index].idling = mars->port[index].watching = false;
 		mars->cpu[index].cycles = cycles;
 		mars->pending[index] = 0;
 		mars->interrupt_mask[index] = 0;
 		update_irl(mars, index);
 	}
+	if (!mars->boot_sh2[0] || !mars->boot_sh2[1]) start_cartridge(mars);
 }
 
 static uint16_t system_read(struct karashi_mars *mars, unsigned index, unsigned offset) {
@@ -331,6 +376,13 @@ static uint16_t system_read(struct karashi_mars *mars, unsigned index, unsigned 
 	}
 }
 
+static void report_change(struct karashi_mars *mars, const struct karashi_sh2 *cpu) {
+	if (!mars->awaiting) return;
+	mars->awaiting = false;
+	mars->changed = cpu->cycles;
+	mars->cpu[0].yield = mars->cpu[1].yield = true;
+}
+
 static void system_write(struct karashi_mars *mars, unsigned index, unsigned offset, uint16_t value, uint16_t lanes) {
 	struct karashi_sh2 *cpu = &mars->cpu[index];
 
@@ -349,7 +401,9 @@ static void system_write(struct karashi_mars *mars, unsigned index, unsigned off
 		return;
 	}
 	if (offset >= 0x20 && offset < 0x30) {
+		uint16_t before = comm_read(mars, offset);
 		comm_write(mars, offset, value, lanes);
+		if (comm_read(mars, offset) != before) report_change(mars, cpu);
 		return;
 	}
 	switch (offset & 0xfe) {
@@ -364,6 +418,7 @@ static void system_write(struct karashi_mars *mars, unsigned index, unsigned off
 		case 0x16: mars->pending[index] &= (uint8_t) ~PENDING_V; update_irl(mars, index); break;
 		case 0x18: mars->pending[index] &= (uint8_t) ~PENDING_H; update_irl(mars, index); break;
 		case 0x1a:
+			if (mars->interrupt_control & 1u << index) report_change(mars, cpu);
 			mars->interrupt_control &= (uint16_t) ~(1u << index);
 			mars->pending[index] &= (uint8_t) ~PENDING_CMD;
 			update_irl(mars, index);
@@ -487,11 +542,18 @@ static void sh2_write32(void *context, uint32_t address, uint32_t value) {
 	sh2_write16(context, address + 2, (uint16_t) value);
 }
 
+static const uint16_t vector_routines[0x20] = {
+	0x0039, 0x0001, 0x00a1, 0x5107, 0x1280, 0x0239, 0x00fe, 0x00a1, 0x5107, 0x4e75,
+	0x48e7, 0x0140, 0x0039, 0x0001, 0x00a1, 0x5107, 0x43f9, 0x00a1, 0x30f1, 0x7e07,
+	0x1298, 0x5489, 0x51cf, 0xfffa, 0x0239, 0x00fe, 0x00a1, 0x5107, 0x4cdf, 0x0280, 0x4e75, 0xffff
+};
+
 static uint16_t boot_rom_word(const struct karashi_mars *mars, uint32_t address) {
 	uint32_t vector;
 
 	if (mars->boot_68k) return get16(mars->boot_68k, address & 0xfe);
 	if (address >= 0x100) return 0xffff;
+	if (address >= VECTOR_ROUTINES) return vector_routines[(address - VECTOR_ROUTINES) >> 1];
 	vector = address < 4 ? 0 : 0x880200 + ((address >> 2) - 1) * 6;
 	return (uint16_t) (address & 2 ? vector : vector >> 16);
 }
@@ -532,7 +594,14 @@ void karashi_mars_set_rom_capacity(struct karashi_mars *mars, size_t capacity) {
 	for (index = 0; index < 2; index++) {
 		mars->cpu[index].bus.direct[0x02] = capacity ? (uint8_t *) (uintptr_t) mars->rom : NULL;
 		mars->cpu[index].bus.direct_mask[0x02] = capacity ? (uint32_t) capacity - 1 : 0;
+		karashi_sh2_bind_region(&mars->cpu[index], 0x02);
 	}
+}
+
+static void attach_recompiler(struct karashi_mars *mars) {
+	karashi_sh2_jit_flush(mars->jit);
+	karashi_sh2_jit_attach(mars->jit, &mars->cpu[0], 0);
+	karashi_sh2_jit_attach(mars->jit, &mars->cpu[1], 1);
 }
 
 void karashi_mars_rebind(struct karashi_mars *mars) {
@@ -552,8 +621,26 @@ void karashi_mars_rebind(struct karashi_mars *mars) {
 		mars->cpu[index].bus.direct_mask[0x04] = KARASHI_MARS_FRAME_SIZE - 1;
 		mars->cpu[index].bus.direct[0x06] = mars->sdram;
 		mars->cpu[index].bus.direct_mask[0x06] = KARASHI_MARS_SDRAM_SIZE - 1;
-		mars->cpu[index].bus.direct_write[0x06] = true;
+		mars->cpu[index].bus.direct_write[0x04] = KARASHI_SH2_STORE_OVERLAY;
+		mars->cpu[index].bus.direct_write[0x06] = KARASHI_SH2_STORE_PLAIN;
+		karashi_sh2_bind(&mars->cpu[index]);
 	}
+	attach_recompiler(mars);
+}
+
+bool karashi_mars_set_recompiler(struct karashi_mars *mars, bool enabled) {
+	if (enabled != (mars->jit != NULL)) {
+		if (!enabled) karashi_sh2_jit_close(mars->jit);
+		mars->jit = enabled ? karashi_sh2_recompiler() : NULL;
+		attach_recompiler(mars);
+	}
+	return mars->jit != NULL;
+}
+
+static const void *steady_register(void *context, uint32_t address) {
+	const struct karashi_mars_port *port = context;
+
+	return address >= 0x4020 && address < 0x4030 ? &port->mars->comm[(address & 15) >> 1] : NULL;
 }
 
 void karashi_mars_reset(struct karashi_mars *mars, bool pal) {
@@ -585,6 +672,7 @@ void karashi_mars_reset(struct karashi_mars *mars, bool pal) {
 	mars->pwm_frames = 0;
 	for (index = 0; index < 2; index++) {
 		struct karashi_sh2_bus bus;
+		memset(&bus, 0, sizeof(bus));
 		mars->port[index].mars = mars;
 		mars->port[index].index = index;
 		bus.context = &mars->port[index];
@@ -595,13 +683,11 @@ void karashi_mars_reset(struct karashi_mars *mars, bool pal) {
 		bus.read32 = sh2_read32;
 		bus.write32 = sh2_write32;
 		bus.serial = serial_link;
+		bus.steady = steady_register;
 		bus.boot = mars->boot_sh2_size[index] && !(mars->boot_sh2_size[index] & (mars->boot_sh2_size[index] - 1))
 		               ? mars->boot_sh2[index]
 		               : NULL;
 		bus.boot_mask = mars->boot_sh2_size[index] ? (uint32_t) mars->boot_sh2_size[index] - 1 : 0;
-		memset(bus.direct, 0, sizeof(bus.direct));
-		memset(bus.direct_mask, 0, sizeof(bus.direct_mask));
-		memset(bus.direct_write, 0, sizeof(bus.direct_write));
 		if (mars->rom_capacity) {
 			bus.direct[0x02] = (uint8_t *) (uintptr_t) mars->rom;
 			bus.direct_mask[0x02] = (uint32_t) mars->rom_capacity - 1;
@@ -610,9 +696,18 @@ void karashi_mars_reset(struct karashi_mars *mars, bool pal) {
 		bus.direct_mask[0x04] = KARASHI_MARS_FRAME_SIZE - 1;
 		bus.direct[0x06] = mars->sdram;
 		bus.direct_mask[0x06] = KARASHI_MARS_SDRAM_SIZE - 1;
-		bus.direct_write[0x06] = true;
+		bus.direct_write[0x04] = KARASHI_SH2_STORE_OVERLAY;
+		bus.direct_write[0x06] = KARASHI_SH2_STORE_PLAIN;
+		mars->cpu[index].jit = NULL;
 		karashi_sh2_init(&mars->cpu[index], &bus);
 	}
+	attach_recompiler(mars);
+}
+
+const uint8_t *karashi_mars_rom_page(const struct karashi_mars *mars, unsigned page) {
+	uint32_t offset = page < 0x90 ? (page - 0x88u) << 16 : (uint32_t) (mars->bank & 3) * 0x100000 + ((page - 0x90u) << 16);
+
+	return (size_t) offset + 0x10000 <= mars->rom_size ? mars->rom + offset : NULL;
 }
 
 bool karashi_mars_owns(const struct karashi_mars *mars, uint32_t address) {
@@ -754,15 +849,101 @@ void karashi_mars_write16(struct karashi_mars *mars, uint32_t address, uint16_t 
 	} else if (address >= 0x840000 && address < 0x860000) put16(mars->frame[mars->display ^ 1], frame_offset(address), value);
 }
 
+static const uint32_t idle_word;
+static const struct karashi_sh2_watch idle_watch = {{&idle_word, &idle_word, &idle_word, &idle_word}, {0}, 0};
+
 static bool woken(struct karashi_mars *mars, unsigned index) {
 	struct karashi_mars_port *port = &mars->port[index];
+	struct karashi_sh2 *cpu = &mars->cpu[index];
 
-	return mars->cpu[index ^ 1].stores != port->wake_stores || mars->writes != port->wake_writes
-	       || karashi_sh2_interrupt_ready(&mars->cpu[index]);
+	if (port->watching ? karashi_sh2_watch_changed(&port->watch)
+	                   : !port->idling && (mars->cpu[index ^ 1].stores != port->wake_stores || mars->writes != port->wake_writes)) {
+		return true;
+	}
+	if (cpu->interrupt_check) cpu->interrupt_check = karashi_sh2_interrupt_ready(cpu);
+	return cpu->interrupt_check;
+}
+
+static uint64_t pwm_due(const struct karashi_mars *mars) {
+	return mars->pwm_control & 0x0f ? mars->pwm_time + pwm_period(mars) : UINT64_MAX;
+}
+
+static uint64_t quiet_until(const struct karashi_mars *mars, const struct karashi_sh2 *sleeper, uint64_t goal) {
+	uint64_t due = pwm_due(mars);
+	uint64_t event = karashi_sh2_next_event(sleeper);
+
+	if (event < due) due = event;
+	return due <= goal ? due - 1 : goal;
+}
+
+static bool rests(struct karashi_mars *mars, unsigned index, uint64_t quantum) {
+	struct karashi_mars_port *port = &mars->port[index];
+	uint64_t room = quantum - mars->cpu[index].cycles;
+
+	if (woken(mars, index)) return false;
+	if (port->idling) return room >= 4;
+	if (!port->watching || room >= port->watch.loop) return true;
+	return !port->fresh && mars->cpu[index ^ 1].stores == port->wake_stores && mars->writes == port->wake_writes;
+}
+
+static uint64_t run_port(struct karashi_mars *mars, unsigned *turn, uint64_t quantum, uint64_t goal) {
+	for (;;) {
+		unsigned index = *turn;
+		struct karashi_sh2 *cpu = &mars->cpu[index];
+		struct karashi_mars_port *port = &mars->port[index];
+		struct karashi_sh2 *other = &mars->cpu[index ^ 1];
+		struct karashi_mars_port *rest = &mars->port[index ^ 1];
+		uint64_t before = quantum;
+		uint64_t far = cpu->yield ? quantum : goal;
+
+		if (cpu->cycles >= quantum) return quantum;
+		if (port->sleeping) {
+			if (rests(mars, index, quantum)) {
+				karashi_sh2_wait(cpu, quantum);
+				port->fresh = false;
+				port->wake_stores = other->stores;
+				port->wake_writes = mars->writes;
+				return quantum;
+			}
+			port->sleeping = port->idling = port->watching = false;
+			cpu->polling = false;
+		}
+		if (!rest->sleeping) {
+			uint64_t limit = pwm_due(mars);
+			if (!karashi_sh2_run_pair(mars->cpu, turn, &quantum, limit < far ? limit : far)) karashi_sh2_run(cpu, quantum);
+			if (index != *turn) {
+				cpu = other;
+				port = rest;
+				other = &mars->cpu[index];
+			}
+		} else if (other->cycles <= quantum && !woken(mars, index ^ 1)) {
+			quantum = karashi_sh2_run_until(
+				cpu, quantum, quiet_until(mars, other, far), other, rest->watching ? &rest->watch : rest->idling ? &idle_watch : NULL
+			);
+			if (quantum != before) karashi_sh2_wait(other, index ? quantum : quantum - KARASHI_SH2_QUANTUM);
+		} else {
+			karashi_sh2_run(cpu, quantum);
+		}
+		if (cpu->fault != KARASHI_SH2_FAULT_NONE) {
+			cpu->cycles = quantum;
+			return quantum;
+		}
+		if (cpu->idle) {
+			karashi_sh2_skip_idle(cpu, quantum);
+			port->sleeping = port->idling = cpu->cycles == quantum;
+		} else if (cpu->polling && !port->sleeping) {
+			port->sleeping = true;
+			port->watching = karashi_sh2_watch_loop(cpu, &port->watch);
+			port->fresh = false;
+			port->wake_stores = other->stores;
+			port->wake_writes = mars->writes;
+		}
+	}
 }
 
 void karashi_mars_run(struct karashi_mars *mars, uint64_t target) {
 	uint64_t goal;
+	uint64_t reached = 0;
 	unsigned index;
 
 	if (target <= mars->clock) return;
@@ -776,42 +957,36 @@ void karashi_mars_run(struct karashi_mars *mars, uint64_t target) {
 	service_fifo(mars);
 	for (index = 0; index < 2; index++) {
 		mars->cpu[index].budget = goal;
-		mars->cpu[index].polling = false;
-		mars->port[index].sleeping = false;
+		if (mars->port[index].watching) mars->port[index].fresh = true;
+		else if (!mars->port[index].idling) mars->cpu[index].polling = mars->port[index].sleeping = false;
 	}
 	for (;;) {
 		uint64_t lowest = mars->cpu[0].cycles < mars->cpu[1].cycles ? mars->cpu[0].cycles : mars->cpu[1].cycles;
 		uint64_t quantum;
 
 		if (lowest >= goal) break;
-		quantum = lowest + QUANTUM < goal ? lowest + QUANTUM : goal;
-		for (index = 0; index < 2; index++) {
-			struct karashi_sh2 *cpu = &mars->cpu[index];
-			struct karashi_mars_port *port = &mars->port[index];
-			while (cpu->cycles < quantum) {
-				if (port->sleeping) {
-					if (!woken(mars, index)) {
-						karashi_sh2_wait(cpu, quantum);
-						break;
-					}
-					port->sleeping = false;
-					cpu->polling = false;
-				}
-				karashi_sh2_run(cpu, quantum);
-				if (cpu->fault != KARASHI_SH2_FAULT_NONE) {
-					cpu->cycles = quantum;
-					break;
-				}
-				if (cpu->idle) karashi_sh2_skip_idle(cpu, quantum);
-				if (cpu->polling && !port->sleeping) {
-					port->sleeping = true;
-					port->wake_stores = mars->cpu[index ^ 1].stores;
-					port->wake_writes = mars->writes;
-				}
-			}
+		quantum = lowest + KARASHI_SH2_QUANTUM < goal ? lowest + KARASHI_SH2_QUANTUM : goal;
+		for (index = 0; index < 2; index++) quantum = run_port(mars, &index, quantum, goal);
+		if (quantum >= pwm_due(mars)) pwm_advance(mars, quantum);
+		reached = quantum;
+		if (mars->cpu[0].yield) {
+			mars->clock = (reached * 7 + 2) / 3;
+			mars->cpu[0].yield = mars->cpu[1].yield = false;
+			break;
 		}
-		pwm_advance(mars, quantum);
 	}
+	pwm_advance(mars, reached);
+}
+
+uint64_t karashi_mars_await(struct karashi_mars *mars, uint64_t target) {
+	bool changed;
+
+	if (target <= mars->clock) return mars->clock;
+	mars->awaiting = true;
+	karashi_mars_run(mars, target);
+	changed = !mars->awaiting;
+	mars->awaiting = false;
+	return changed ? (mars->changed * 7 + 2) / 3 : target;
 }
 
 void karashi_mars_begin_line(struct karashi_mars *mars, unsigned line, unsigned height, uint64_t line_start) {
@@ -833,8 +1008,9 @@ void karashi_mars_end_frame(struct karashi_mars *mars) {
 
 	for (index = 0; index < 2; index++) {
 		karashi_sh2_forget_loops(&mars->cpu[index]);
-		mars->port[index].sleeping = false;
+		mars->port[index].sleeping = mars->port[index].idling = mars->port[index].watching = false;
 	}
+	karashi_sh2_jit_age(mars->jit);
 }
 
 void karashi_mars_end_active(struct karashi_mars *mars) {
@@ -850,39 +1026,63 @@ unsigned karashi_mars_height(const struct karashi_mars *mars) {
 	return mars->pal && (mars->bitmap_mode & MODE_240) ? 240 : 224;
 }
 
-void karashi_mars_render_line(
-	const struct karashi_mars *mars, unsigned line, karashi_pixel *output, const uint8_t *backdrop
+static void render_palette(
+	const struct karashi_mars *mars, const uint8_t *restrict index, karashi_pixel *restrict output,
+	const uint8_t *restrict backdrop, unsigned invert
 ) {
+	unsigned x;
+
+	for (x = 0; x < KARASHI_MARS_WIDTH; x++) {
+		unsigned entry = index[x];
+		unsigned front = (mars->palette[entry] >> 15 ^ invert) | backdrop[x];
+		output[x] = front ? mars->colours[entry] : output[x];
+	}
+}
+
+void karashi_mars_render_line(
+	const struct karashi_mars *mars, unsigned line, karashi_pixel *restrict output, const uint8_t *restrict backdrop
+) {
+	uint8_t clear[KARASHI_MARS_WIDTH];
 	const uint8_t *frame = mars->frame[mars->display];
 	unsigned mode = mars->bitmap_mode & 3;
-	bool priority = (mars->bitmap_mode & MODE_PRIORITY) != 0;
-	uint16_t start;
-	uint16_t pixels[KARASHI_MARS_WIDTH];
+	unsigned invert = (mars->bitmap_mode & MODE_PRIORITY) != 0;
+	uint8_t row[KARASHI_MARS_WIDTH];
+	uint32_t start;
 	unsigned x;
 
 	if (!mode || line >= 256) return;
+	if (!backdrop) backdrop = memset(clear, 1, sizeof(clear));
 	start = get16(frame, line * 2);
+	if (mode == 2) {
+		uint8_t wrapped[KARASHI_MARS_WIDTH * 2];
+		const uint8_t *source = frame + start * 2;
+		if (start + KARASHI_MARS_WIDTH > 0x10000) {
+			for (x = 0; x < KARASHI_MARS_WIDTH; x++) memcpy(wrapped + x * 2, frame + ((start + x) & 0xffff) * 2, 2);
+			source = wrapped;
+		}
+		for (x = 0; x < KARASHI_MARS_WIDTH; x++) {
+			uint16_t colour = (uint16_t) (source[x * 2] << 8 | source[x * 2 + 1]);
+			unsigned front = (colour >> 15 ^ invert) | backdrop[x];
+			output[x] = front ? convert(colour) : output[x];
+		}
+		return;
+	}
 	if (mode == 1) {
-		uint32_t base = (uint32_t) start * 2 + (mars->shift & 1);
-		for (x = 0; x < KARASHI_MARS_WIDTH; x++) pixels[x] = mars->palette[frame[(base + x) & (KARASHI_MARS_FRAME_SIZE - 1)]];
-	} else if (mode == 2) {
-		for (x = 0; x < KARASHI_MARS_WIDTH; x++) pixels[x] = get16(frame, (uint32_t) ((start + x) & 0xffff) * 2);
+		uint32_t base = start * 2 + (mars->shift & 1);
+		if (base + KARASHI_MARS_WIDTH <= KARASHI_MARS_FRAME_SIZE) {
+			render_palette(mars, frame + base, output, backdrop, invert);
+			return;
+		}
+		for (x = 0; x < KARASHI_MARS_WIDTH; x++) row[x] = frame[(base + x) & (KARASHI_MARS_FRAME_SIZE - 1)];
 	} else {
-		uint16_t address = start;
-		x = 0;
-		while (x < KARASHI_MARS_WIDTH) {
-			uint16_t run = get16(frame, (uint32_t) address * 2);
-			unsigned length = (run >> 8) + 1u;
-			uint16_t colour = mars->palette[run & 0xff];
-			address++;
-			while (length-- && x < KARASHI_MARS_WIDTH) pixels[x++] = colour;
+		for (x = 0; x < KARASHI_MARS_WIDTH; start = (start + 1) & 0xffff) {
+			unsigned length = frame[start * 2] + 1u;
+			if (length > KARASHI_MARS_WIDTH - x) length = KARASHI_MARS_WIDTH - x;
+			memset(row + x, frame[start * 2 + 1], length);
+			x += length;
 		}
 	}
-	for (x = 0; x < KARASHI_MARS_WIDTH; x++) {
-		uint16_t colour = pixels[x];
-		bool front = priority != ((colour & 0x8000) != 0);
-		if (front || !backdrop || backdrop[x]) output[x] = convert(colour);
-	}
+	render_palette(mars, row, output, backdrop, invert);
 }
 
 void karashi_mars_mix_audio(struct karashi_mars *mars, int16_t *audio, unsigned frames) {

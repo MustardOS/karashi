@@ -21,6 +21,10 @@ struct karashi_mars_port {
 	struct karashi_mars *mars;
 	unsigned index;
 	bool sleeping;
+	bool idling;
+	bool watching;
+	bool fresh;
+	struct karashi_sh2_watch watch;
 	uint64_t wake_stores;
 	uint64_t wake_writes;
 };
@@ -78,6 +82,9 @@ struct karashi_mars {
 	uint64_t clock;
 	uint64_t pwm_time;
 	uint64_t writes;
+	uint64_t changed;
+	bool awaiting;
+	struct karashi_sh2_jit *jit;
 	unsigned pwm_frames;
 	int16_t pwm_audio[KARASHI_MARS_PWM_CAPACITY * 2];
 };
@@ -88,13 +95,16 @@ void karashi_mars_set_boot(
 	const uint8_t *slave, size_t slave_size
 );
 void karashi_mars_set_rom_capacity(struct karashi_mars *mars, size_t capacity);
+bool karashi_mars_set_recompiler(struct karashi_mars *mars, bool enabled);
 void karashi_mars_rebind(struct karashi_mars *mars);
 void karashi_mars_reset(struct karashi_mars *mars, bool pal);
+const uint8_t *karashi_mars_rom_page(const struct karashi_mars *mars, unsigned page);
 bool karashi_mars_owns(const struct karashi_mars *mars, uint32_t address);
 uint8_t karashi_mars_read8(struct karashi_mars *mars, uint32_t address);
 uint16_t karashi_mars_read16(struct karashi_mars *mars, uint32_t address);
 void karashi_mars_write8(struct karashi_mars *mars, uint32_t address, uint8_t value);
 void karashi_mars_write16(struct karashi_mars *mars, uint32_t address, uint16_t value);
+uint64_t karashi_mars_await(struct karashi_mars *mars, uint64_t target);
 void karashi_mars_run(struct karashi_mars *mars, uint64_t target);
 void karashi_mars_begin_line(struct karashi_mars *mars, unsigned line, unsigned height, uint64_t line_start);
 void karashi_mars_end_active(struct karashi_mars *mars);
