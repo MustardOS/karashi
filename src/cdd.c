@@ -12,6 +12,7 @@ enum {
 	REPORT_ERROR = 6,
 	REPORT_BUSY = 15,
 	SETTLE = 11,
+	ARRIVING = 2,
 	SEEK_TICKS = 120,
 	SEEK_SPAN = 270000,
 	SPIRAL_START = 70798,
@@ -62,6 +63,10 @@ bool karashi_cdd_on_data(const struct karashi_cdd *cdd) {
 	return track && track->data;
 }
 
+static uint8_t shown_status(const struct karashi_cdd *cdd) {
+	return cdd->status == KARASHI_CDD_SEEKING && cdd->delay <= ARRIVING ? cdd->next : cdd->status;
+}
+
 static void put_time(struct karashi_cdd *cdd, uint32_t frames) {
 	uint8_t time[3];
 	unsigned index;
@@ -86,7 +91,7 @@ static void put_report(struct karashi_cdd *cdd) {
 	memset(cdd->reply + 1, 0, sizeof(cdd->reply) - 1);
 	cdd->reply[1] = cdd->report;
 	if (cdd->status == KARASHI_CDD_STOPPED && cdd->report < REPORT_LENGTH) return;
-	if (cdd->status == KARASHI_CDD_SEEKING || cdd->status == KARASHI_CDD_OPEN || !track) {
+	if (shown_status(cdd) == KARASHI_CDD_SEEKING || cdd->status == KARASHI_CDD_OPEN || !track) {
 		cdd->reply[1] = track ? REPORT_BUSY : cdd->report;
 		return;
 	}
@@ -226,7 +231,7 @@ void karashi_cdd_answer(struct karashi_cdd *cdd) {
 	if (cdd->ordered) obey(cdd);
 	cdd->ordered = false;
 	put_report(cdd);
-	cdd->reply[0] = cdd->status;
+	cdd->reply[0] = shown_status(cdd);
 	for (index = 0; index < 9; index++) sum += cdd->reply[index];
 	cdd->reply[9] = (uint8_t) (~sum & 15);
 }

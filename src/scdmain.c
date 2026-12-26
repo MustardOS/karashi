@@ -60,14 +60,25 @@ enum {
 	GATE_ANSWER = 0xa12020,
 	PAD_DATA = 0xa10003,
 	PAD_CONTROL = 0xa10009,
+	SOUND_RAM = 0xa00000,
+	SOUND_BUS = 0xa11100,
+	SOUND_RESET = 0xa11200,
 	CART_START = 0x600000,
 	PROGRAM = 0x6000,
 	SECTOR = 2048,
 	BOOT_SECTORS = 16,
 	LOGO_FRAMES = 40,
 	FLAG_CARRY = 1,
-	FLAG_ZERO = 4
+	FLAG_ZERO = 4,
+	FLAG_TURN = 1,
+	FLAG_SHARED = 2,
+	SHARE_ACTIVE = 1,
+	SHARE_TURN = 2,
+	SHARE_LOAD = 4
 };
+
+static const uint32_t ENTRY = 0xffff0000;
+static const uint32_t ENTRY_STACK = 0xfffffcfc;
 
 static uint8_t peek8(struct karashi_md *md, uint32_t address) {
 	return md->cpu.bus.read(md->cpu.bus.context, address & 0xffffff);
@@ -520,30 +531,43 @@ static unsigned unpack_map(struct karashi_md *md) {
 	return limit;
 }
 
+static void set_shared_flags(struct karashi_md *md, unsigned clear, unsigned set) {
+	poke8(md, GATE_FLAGS, (peek8(md, GATE_FLAGS) & ~clear) | set);
+}
+
 static bool share_registers(struct karashi_md *md) {
-	unsigned mine = (peek8(md, FLAG_CACHE) | 1) ^ 2;
+	unsigned flags = peek8(md, FLAG_CACHE) & ~(unsigned) FLAG_SHARED;
 	unsigned theirs = peek8(md, GATE_FLAGS + 1);
+	bool running = (peek8(md, GATE_CONTROL) & 3) == 1;
 	unsigned index;
 
-	if (!md->scd.sync_wait) signal_sub(md);
-	poke8(md, GATE_FLAGS, mine);
-	md->scd.sync_wait = (theirs & 1) && ((theirs ^ mine) & 2);
-	if (md->scd.sync_wait) return false;
-	if (!(theirs & 1)) return true;
-	poke8(md, FLAG_CACHE, mine);
-	poke8(md, FLAG_CACHE + 1, theirs);
-	for (index = 0; index < 16; index += 2) {
-		poke16(md, GATE_COMMAND + index, peek16(md, COMMAND_CACHE + index));
-		poke16(md, COMMAND_CACHE + index, 0);
-		poke16(md, ANSWER_CACHE + index, peek16(md, GATE_ANSWER + index));
+	set_shared_flags(md, 0, SHARE_ACTIVE);
+	if (running && (theirs & SHARE_ACTIVE)) {
+		if (!(theirs & SHARE_TURN) == !(flags & FLAG_TURN)) return false;
+		flags = (flags ^ FLAG_TURN) | FLAG_SHARED;
+		poke8(md, FLAG_CACHE + 1, theirs);
+		for (index = 0; index < 16; index += 2) {
+			poke16(md, GATE_COMMAND + index, peek16(md, COMMAND_CACHE + index));
+			poke16(md, COMMAND_CACHE + index, 0);
+			poke16(md, ANSWER_CACHE + index, peek16(md, GATE_ANSWER + index));
+		}
 	}
+	poke8(md, FLAG_CACHE, flags);
+	if (!running) return true;
+	signal_sub(md);
+	set_shared_flags(md, 0, SHARE_TURN);
 	return true;
+}
+
+static void queue_command(struct karashi_md *md, unsigned slot) {
+	poke16(md, COMMAND_CACHE + slot * 4, md->cpu.d[0]);
+	poke16(md, COMMAND_CACHE + slot * 4 + 2, md->cpu.d[1]);
 }
 
 static void clear_shared(struct karashi_md *md) {
 	unsigned index;
 
-	poke8(md, FLAG_CACHE, 0);
+	poke16(md, FLAG_CACHE, 0);
 	poke8(md, GATE_FLAGS, 0);
 	for (index = 0; index < 16; index += 2) {
 		poke16(md, COMMAND_CACHE + index, 0);
@@ -675,6 +699,18 @@ static void put_jumps(struct karashi_md *md) {
 	poke32(md, JUMPS + 8, IMAGE_SIGNAL);
 }
 
+static void start_sound(struct karashi_md *md) {
+	static const uint8_t idle[] = {0xf3, 0x18, 0xfe};
+	unsigned index;
+
+	poke16(md, SOUND_BUS, 0x100);
+	poke16(md, SOUND_RESET, 0x100);
+	for (index = 0; index < sizeof(idle); index++) poke8(md, SOUND_RAM + index, idle[index]);
+	poke16(md, SOUND_RESET, 0);
+	poke16(md, SOUND_RESET, 0x100);
+	poke16(md, SOUND_BUS, 0);
+}
+
 static void start_machine(struct karashi_md *md) {
 	struct karashi_m68k *cpu = &md->cpu;
 
@@ -688,6 +724,7 @@ static void start_machine(struct karashi_md *md) {
 	clear_video(md);
 	fill(md, 0xc0000000, 63, 0);
 	prepare_pads(md);
+	start_sound(md);
 	poke16(md, RANDOM, 0x5a17);
 	poke8(md, GATE_FLAGS, 0x80);
 	if (!load_boot_program(md)) return;
@@ -696,9 +733,9 @@ static void start_machine(struct karashi_md *md) {
 	poke8(md, GATE_CONTROL, 1);
 	memset(cpu->d, 0, sizeof(cpu->d));
 	memset(cpu->a, 0, sizeof(cpu->a));
-	cpu->a[7] = STACK - 4;
+	cpu->a[7] = ENTRY_STACK;
 	cpu->sr = 0x2000;
-	cpu->pc = WORK;
+	cpu->pc = ENTRY;
 	set_register(md, 1, 0x64);
 }
 
@@ -807,21 +844,20 @@ static unsigned call_library(struct karashi_md *md, unsigned number) {
 		case 0x344:
 			if (!share_registers(md)) repeat(md);
 			break;
+		case 0x348: set_shared_flags(md, SHARE_TURN, 0); break;
 		case 0x34c:
 			if (!(peek8(md, GATE_FLAGS + 1) & 0x40)) {
 				repeat(md);
 				return 60;
 			}
-			poke8(md, FLAG_CACHE, peek8(md, FLAG_CACHE) & 0xfb);
-			poke8(md, GATE_FLAGS, peek8(md, FLAG_CACHE));
+			set_shared_flags(md, SHARE_LOAD, 0);
 			break;
-		case 0x350:
-		case 0x354:
-		case 0x358:
+		case 0x350: queue_command(md, 0); break;
+		case 0x354: queue_command(md, 2); break;
+		case 0x358: queue_command(md, 3); break;
 		case 0x35c:
-			poke16(md, COMMAND_CACHE + (number * 4 + 0x280 - 0x350), d[0]);
-			poke16(md, COMMAND_CACHE + (number * 4 + 0x280 - 0x350) + 2, d[1]);
-			if (number * 4 + 0x280 == 0x354 && (d[0] & 0xffff) == 1) poke8(md, FLAG_CACHE, peek8(md, FLAG_CACHE) | 4);
+			if ((d[0] & 0xffff) == 1) set_shared_flags(md, 0, SHARE_LOAD);
+			queue_command(md, 1);
 			break;
 		case 0x360: signal_sub(md); break;
 		case 0x364: return show_logo(md);

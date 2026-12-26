@@ -181,6 +181,24 @@ static void test_shifts_and_dbcc(void) {
 	assert(cpu.pc == 0x110 && (cpu.d[1] & 0xffff) == 0xffff);
 }
 
+static void test_wide_program_address(void) {
+	struct karashi_m68k cpu;
+	struct fixture fixture;
+	unsigned step;
+
+	initialise(&cpu, &fixture);
+	put32(&fixture, 4, 0xffff0100);
+	put16(&fixture, 0xf0100, 0x6100);
+	put16(&fixture, 0xf0102, 0x0006);
+	put16(&fixture, 0xf0108, 0x41fa);
+	put16(&fixture, 0xf010a, 0x0010);
+	karashi_m68k_reset(&cpu);
+	for (step = 0; step < 2; step++) karashi_m68k_step(&cpu);
+	assert(cpu.a[0] == 0xffff011a && cpu.pc == 0xffff010c);
+	assert(fixture.memory[0x7fffc] == 0xff && fixture.memory[0x7fffd] == 0xff);
+	assert(fixture.memory[0x7fffe] == 0x01 && fixture.memory[0x7ffff] == 0x04);
+}
+
 static void test_bit_operations(void) {
 	struct karashi_m68k cpu;
 	struct fixture fixture;
@@ -571,6 +589,7 @@ static void test_run_loop_skip(void) {
 }
 
 int main(void) {
+	test_wide_program_address();
 	test_reset_move_and_flags();
 	test_effective_addresses();
 	test_arithmetic_and_conditions();

@@ -308,7 +308,7 @@ static bool vdp_address(uint32_t address) {
 }
 
 static uint8_t open_bus(const struct karashi_md *machine, uint32_t address) {
-	return rom_byte(machine, machine->cpu.pc + (address & 1));
+	return (uint8_t) (machine->cpu.prefetch[0] >> (address & 1 ? 0 : 8));
 }
 
 static uint64_t expansion_await(void *context, uint64_t limit) {
@@ -493,7 +493,7 @@ static uint8_t memory_read(void *context, uint32_t address) {
 	if (address >= 0xa10000 && address < 0xa10020) return io_read(machine, address);
 	if ((address & 0xffff00) == 0xa11100) {
 		if (address & 1) return open_bus(machine, address);
-		return (uint8_t) ((open_bus(machine, address) & 0xfe) | (machine->z80_bus_requested ? 0 : 1));
+		return (uint8_t) ((open_bus(machine, address) & 0xfe) | (machine->z80_bus_requested && !machine->z80_reset_asserted ? 0 : 1));
 	}
 	if ((address & 0xffff00) == 0xa11200) return open_bus(machine, address);
 	if (address == 0xa1300b && machine->eeprom_mapping == KARASHI_MD_EEPROM_SPI) {

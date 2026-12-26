@@ -52,7 +52,6 @@ struct karashi_scd {
 	uint64_t ready_time;
 	uint32_t main_clock;
 	uint32_t frame_wait;
-	bool sync_wait;
 	uint32_t drive_part;
 	uint16_t audio_place;
 	uint16_t reg[0x100];
@@ -73,6 +72,7 @@ struct karashi_scd {
 	bool graphics_held;
 	bool transfer_held;
 	bool changed;
+	uint64_t change_time;
 	bool mapped;
 	uint8_t program[KARASHI_SCD_PROGRAM_SIZE];
 	uint8_t word[KARASHI_SCD_WORD_SIZE];

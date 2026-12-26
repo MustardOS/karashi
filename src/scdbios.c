@@ -48,7 +48,13 @@ enum {
 	FULL = 0x400,
 	SECTOR_DATA = 2048,
 	SECTOR_HEAD = 4,
-	TRACK_DATA = 0x80
+	TRACK_DATA = 0x80,
+	ANSWER_BUSY = 0x7f,
+	ANSWER_PAUSE_TIME = 0x10,
+	ANSWER_STOP = 0x24,
+	ANSWER_MOVE = 0x30,
+	ANSWER_DONE = 0x34,
+	ANSWER_READY = 0x8000
 };
 
 enum phase {
@@ -216,6 +222,10 @@ static unsigned binary(unsigned value) {
 
 static uint32_t frames_of(uint32_t clock) {
 	return (binary(clock >> 24 & 0xff) * 60 + binary(clock >> 16 & 0xff)) * 75 + binary(clock >> 8 & 0xff);
+}
+
+static void set_low(uint32_t *place, unsigned value) {
+	*place = (*place & 0xffff0000) | (value & 0xffff);
 }
 
 static void set_carry(struct karashi_scd *scd, bool carry) {
@@ -400,8 +410,7 @@ static void begin(struct karashi_scd *scd) {
 			break;
 		case CALL_PAUSE:
 		case CALL_DATA_PAUSE:
-			if (bios->phase == PHASE_SEEKING) bios->next = PHASE_PAUSED;
-			else if (bios->phase == PHASE_STOPPED) break;
+			if (bios->phase == PHASE_STOPPED || (bios->busy && bios->next == PHASE_PAUSED)) break;
 			change_to(scd, 6, PHASE_PAUSED);
 			break;
 		case CALL_RESUME:
@@ -536,8 +545,10 @@ static void serve_drive(struct karashi_scd *scd) {
 			bios->value[0] = 0;
 		}
 		begin(scd);
-	} else if (bios->ordered) begin(scd);
-	else follow(scd);
+	} else {
+		follow(scd);
+		if (bios->ordered) begin(scd);
+	}
 	if (!bios->sent) ask(scd);
 	fade(scd);
 }
@@ -707,7 +718,10 @@ static unsigned call_disc(struct karashi_scd *scd) {
 		return cycles;
 	}
 	switch (function) {
-		case CALL_BUSY: carry = bios->ordered; break;
+		case CALL_BUSY:
+			carry = bios->ordered;
+			set_low(&cpu->d[0], carry ? ANSWER_BUSY : 0);
+			break;
 		case CALL_STATUS:
 			show_status(scd);
 			cpu->a[0] = STATUS;
@@ -715,6 +729,7 @@ static unsigned call_disc(struct karashi_scd *scd) {
 			break;
 		case CALL_CONTENTS_WRITE: write_contents(scd); break;
 		case CALL_CONTENTS_READ: read_entry(scd); break;
+		case CALL_PAUSE_TIME: set_low(&cpu->d[0], ANSWER_PAUSE_TIME); break;
 		case CALL_FADER_SET: set_fader(scd); break;
 		case CALL_FADER_CHANGE:
 			bios->level_target = scaled(bios, cpu->d[1] >> 16);
@@ -730,21 +745,27 @@ static unsigned call_disc(struct karashi_scd *scd) {
 			carry = !bios->reading;
 			if (bios->reading) capture(scd, false);
 			bios->reading = bios->stalled = false;
+			set_low(&cpu->d[0], ANSWER_STOP);
 			break;
 		case CALL_DATA_READY:
 			carry = !bios->count;
+			set_low(&cpu->d[0], ANSWER_READY);
 			resume_data(scd);
 			break;
 		case CALL_DATA_READ:
 			carry = !read_sector(scd);
+			set_low(&cpu->d[1], 0);
 			cycles = 600;
 			break;
 		case CALL_DATA_MOVE:
 			carry = !move_sector(scd);
 			cycles = carry ? 300 : 22000;
+			set_low(&cpu->d[0], ANSWER_MOVE);
+			if (!carry) set_low(&cpu->d[1], SECTOR_DATA);
 			break;
 		case CALL_DATA_DONE:
 			carry = true;
+			set_low(&cpu->d[0], ANSWER_DONE);
 			resume_data(scd);
 			break;
 		case CALL_CODE_START:
@@ -806,6 +827,7 @@ static void start_program(struct karashi_scd *scd) {
 	cpu->a[7] = STACK;
 	cpu->sr = 0x2200;
 	poke8(scd, GATE_LIGHTS, 2);
+	poke8(scd, GATE_CDC_MODE, TARGET_SUB);
 	poke16(scd, GATE_FADER, FULL << 4);
 	read_contents(scd);
 	bios->phase = PHASE_CONTENTS;

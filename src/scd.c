@@ -70,6 +70,11 @@ static uint64_t sub_now(const struct karashi_scd *scd) {
 	return scd->cpu.cycles;
 }
 
+static void note_change(struct karashi_scd *scd) {
+	if (!scd->changed) scd->change_time = sub_now(scd);
+	scd->changed = true;
+}
+
 static void update_level(struct karashi_scd *scd) {
 	unsigned active = scd->pending;
 	unsigned level = 0;
@@ -173,7 +178,7 @@ static void write_memory_mode(struct karashi_scd *scd, uint16_t value) {
 	if (give != scd->swapped) scd->wanted = false;
 	scd->swapped = give;
 	change_layout(scd, (value & MEMORY_SPLIT) != 0);
-	scd->changed = true;
+	note_change(scd);
 	apply_ownership(scd);
 }
 
@@ -278,14 +283,14 @@ static void decode_step(struct karashi_scd *scd) {
 
 static void end_transfer(struct karashi_scd *scd) {
 	scd->reg[REG_CDC_MODE >> 1] |= MODE_END;
-	scd->changed = true;
+	note_change(scd);
 	update_cdc(scd);
 }
 
 static void fetch_host(struct karashi_scd *scd) {
 	scd->host = karashi_cdc_word(&scd->cdc);
 	scd->reg[REG_CDC_MODE >> 1] |= MODE_READY;
-	scd->changed = true;
+	note_change(scd);
 	if (!scd->cdc.active) end_transfer(scd);
 }
 
@@ -329,7 +334,7 @@ static void start_transfer(struct karashi_scd *scd) {
 	unsigned target = *mode >> 8 & 7;
 
 	*mode &= (uint16_t) ~(MODE_END | MODE_READY);
-	scd->changed = true;
+	note_change(scd);
 	if (target == 2 || target == 3) fetch_host(scd);
 	else if (target == 7 && !scd->wide && !scd->sub_owner) scd->transfer_held = true;
 	else if (target == 4 || target == 5 || target == 7) move_block(scd);
@@ -527,7 +532,7 @@ static void gate_write(struct karashi_scd *scd, unsigned offset, uint16_t value,
 		case REG_STOPWATCH: scd->watch_start = sub_now(scd); return;
 		case REG_FLAGS:
 			*reg = (uint16_t) ((*reg & 0xff00) | (value & 0xff));
-			scd->changed = true;
+			note_change(scd);
 			return;
 		case REG_TIMER:
 			set_timer(scd, value & 0xff);
@@ -569,12 +574,23 @@ static void gate_write(struct karashi_scd *scd, unsigned offset, uint16_t value,
 	if (offset >= REG_COMMAND && offset < REG_STATUS) return;
 	if (offset >= REG_REPLY && offset < REG_ORDER) return;
 	if (offset >= REG_FONT_DATA && offset < REG_STAMP_SIZE) return;
-	if (offset >= REG_STATUS && offset < REG_TIMER) scd->changed = true;
+	if (offset >= REG_STATUS && offset < REG_TIMER) note_change(scd);
 	*reg = merged;
+}
+
+static uint8_t *sub_word(struct karashi_scd *scd, uint32_t address) {
+	unsigned page = address >> 16 & 15;
+
+	if (page >= 8 && page < 12 && !scd->wide && scd->sub_owner) return scd->word + (address & (KARASHI_SCD_WORD_SIZE - 2));
+	if ((page == 12 || page == 13) && scd->wide) return split_bank(scd, true) + (address & (KARASHI_SCD_WORD_SIZE / 2 - 2));
+	return NULL;
 }
 
 static uint16_t sub_read(struct karashi_scd *scd, uint32_t address, uint16_t lanes) {
 	unsigned page = address >> 16 & 15;
+	const uint8_t *word = sub_word(scd, address);
+
+	if (word) return (uint16_t) (word[0] << 8 | word[1]);
 
 	if (page < 8) {
 		const uint8_t *data = scd->program + (address & (KARASHI_SCD_PROGRAM_SIZE - 2));
@@ -584,7 +600,7 @@ static uint16_t sub_read(struct karashi_scd *scd, uint32_t address, uint16_t lan
 		uint8_t value = split_bank(scd, true)[address >> 1 & 0x1ffff];
 		return (uint16_t) ((value & 0xf0) << 4 | (value & 0x0f));
 	}
-	if (page < 12) return scd->sub_owner ? 0xffff : refuse(scd);
+	if (page < 12) return refuse(scd);
 	if (page == 15) {
 		unsigned offset = address & 0xffff;
 		if (offset >= 0x8000) {
@@ -606,6 +622,13 @@ static uint16_t sub_read(struct karashi_scd *scd, uint32_t address, uint16_t lan
 
 static void sub_write(struct karashi_scd *scd, uint32_t address, uint16_t value, uint16_t lanes) {
 	unsigned page = address >> 16 & 15;
+	uint8_t *word = sub_word(scd, address);
+
+	if (word) {
+		if (lanes & 0xff00) word[0] = (uint8_t) (value >> 8);
+		if (lanes & 0xff) word[1] = (uint8_t) value;
+		return;
+	}
 
 	if (page < 8) {
 		uint32_t place = address & (KARASHI_SCD_PROGRAM_SIZE - 2);
@@ -623,7 +646,7 @@ static void sub_write(struct karashi_scd *scd, uint32_t address, uint16_t value,
 		return;
 	}
 	if (page < 12) {
-		if (!scd->sub_owner) refuse(scd);
+		refuse(scd);
 		return;
 	}
 	if (page == 15) {
@@ -712,7 +735,6 @@ void karashi_scd_reset(struct karashi_scd *scd, uint32_t main_clock) {
 	scd->pending = scd->bank = scd->control = scd->decode_stage = 0;
 	scd->host = 0;
 	scd->frame_wait = 0;
-	scd->sync_wait = false;
 	scd->cart_writable = false;
 	memset(&scd->bios, 0, sizeof(scd->bios));
 	scd->wide = scd->sub_owner = scd->wanted = scd->stalled = false;
@@ -793,6 +815,10 @@ uint64_t karashi_scd_await(struct karashi_scd *scd, uint64_t main_time) {
 	while (!scd->changed && scd->main_time < main_time) {
 		uint64_t step = (uint64_t) WATCH_SLICE * scd->main_clock / KARASHI_SCD_CLOCK;
 		karashi_scd_run(scd, scd->main_time + step < main_time ? scd->main_time + step : main_time);
+	}
+	if (scd->changed && scd->time > scd->change_time) {
+		uint64_t since = (scd->time - scd->change_time) * scd->main_clock / KARASHI_SCD_CLOCK;
+		return since < scd->main_time ? scd->main_time - since : 0;
 	}
 	return scd->main_time;
 }
@@ -1076,7 +1102,7 @@ bool karashi_scd_save(const struct karashi_scd *scd, struct karashi_state_writer
 	karashi_state_write_u8(writer, scd->control);
 	karashi_state_write_u8(writer, scd->decode_stage);
 	karashi_state_write_u32(writer, scd->frame_wait);
-	karashi_state_write_bool(writer, scd->sync_wait);
+	karashi_state_write_bool(writer, false);
 	karashi_scdbios_save(&scd->bios, writer);
 	karashi_state_write_u16(writer, scd->host);
 	karashi_state_write_u16(writer, scd->volume);
@@ -1101,6 +1127,7 @@ bool karashi_scd_save(const struct karashi_scd *scd, struct karashi_state_writer
 bool karashi_scd_load(struct karashi_scd *scd, struct karashi_state_reader *reader) {
 	bool loaded = karashi_m68k_load(&scd->cpu, reader) && karashi_pcm_load(&scd->pcm, reader)
 	              && karashi_cdc_load(&scd->cdc, reader) && karashi_cdd_load(&scd->cdd, reader);
+	bool unused;
 	unsigned index;
 
 	loaded = karashi_state_read_u64(reader, &scd->main_time) && loaded;
@@ -1124,7 +1151,7 @@ bool karashi_scd_load(struct karashi_scd *scd, struct karashi_state_reader *read
 	loaded = karashi_state_read_u8(reader, &scd->control) && loaded;
 	loaded = karashi_state_read_u8(reader, &scd->decode_stage) && loaded;
 	loaded = karashi_state_read_u32(reader, &scd->frame_wait) && loaded;
-	loaded = karashi_state_read_bool(reader, &scd->sync_wait) && loaded;
+	loaded = karashi_state_read_bool(reader, &unused) && loaded;
 	loaded = karashi_scdbios_load(&scd->bios, reader) && loaded;
 	loaded = karashi_state_read_u16(reader, &scd->host) && loaded;
 	loaded = karashi_state_read_u16(reader, &scd->volume) && loaded;

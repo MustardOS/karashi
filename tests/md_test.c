@@ -793,6 +793,20 @@ static void test_main_bus_timing(void) {
 	assert(machine.cpu.cycles == clocks + 8);
 }
 
+static void test_sound_bus(void) {
+	static struct karashi_md machine;
+	const struct karashi_m68k_bus *bus = &machine.cpu.bus;
+
+	karashi_md_init(&machine, NULL, 0);
+	machine.cpu.prefetch[0] = 0x66fc;
+	bus->write16(bus->context, 0xa11100, 0x0100);
+	assert(bus->read(bus->context, 0xa11100) == 0x67 && bus->read(bus->context, 0xa11101) == 0xfc);
+	bus->write16(bus->context, 0xa11200, 0x0100);
+	assert(bus->read(bus->context, 0xa11100) == 0x66);
+	bus->write16(bus->context, 0xa11100, 0);
+	assert(bus->read(bus->context, 0xa11100) == 0x67);
+}
+
 static void test_autovector_timing(void) {
 	static struct karashi_md machine;
 	static uint8_t rom[0x400];
@@ -911,6 +925,7 @@ int main(void) {
 	test_regions();
 	test_timing();
 	test_main_bus_timing();
+	test_sound_bus();
 	test_autovector_timing();
 	test_psg_write_timing();
 	test_ports();

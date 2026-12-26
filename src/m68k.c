@@ -173,7 +173,7 @@ __attribute__((noinline, cold)) static void fill_prefetch(struct karashi_m68k *c
 
 INLINE void refill(struct karashi_m68k *cpu) {
 	uint32_t pc = cpu->pc;
-	const uint8_t *page = cpu->bus.read_map[pc >> 16];
+	const uint8_t *page = cpu->bus.read_map[pc >> 16 & 0xff];
 
 	if (UNLIKELY(!page || (pc & 0xffff) > 0xfffc)) {
 		fill_prefetch(cpu);
@@ -187,7 +187,7 @@ INLINE void refill(struct karashi_m68k *cpu) {
 
 INLINE uint16_t fetch16(struct karashi_m68k *cpu) {
 	uint16_t value = cpu->prefetch[0];
-	uint32_t pc = (cpu->pc + 2) & ADDRESS_MASK;
+	uint32_t pc = cpu->pc + 2;
 
 	cpu->prefetch[0] = cpu->prefetch[1];
 	cpu->pc = cpu->prefetch_address = pc;
@@ -478,7 +478,7 @@ static unsigned take_exception(struct karashi_m68k *cpu, unsigned vector, unsign
 	set_status(cpu, (uint16_t) ((old_status | SR_SUPERVISOR) & ~SR_TRACE));
 	push32(cpu, cpu->pc);
 	push16(cpu, old_status);
-	cpu->pc = read32(cpu, vector * 4) & ADDRESS_MASK;
+	cpu->pc = read32(cpu, vector * 4);
 	cpu->stopped = false;
 	return cycles;
 }
@@ -492,7 +492,7 @@ static unsigned take_interrupt(struct karashi_m68k *cpu, unsigned level) {
 	push16(cpu, old_status);
 	if (cpu->bus.acknowledge) cpu->bus.acknowledge(cpu->bus.context, level);
 	else cpu->irq_level = 0;
-	cpu->pc = read32(cpu, (24 + level) * 4) & ADDRESS_MASK;
+	cpu->pc = read32(cpu, (24 + level) * 4);
 	cpu->stopped = false;
 	return 44;
 }
@@ -511,7 +511,7 @@ static unsigned take_address_error(struct karashi_m68k *cpu) {
 	push16(cpu, cpu->error_opcode);
 	push32(cpu, address);
 	push16(cpu, access);
-	cpu->pc = read32(cpu, 3 * 4) & ADDRESS_MASK;
+	cpu->pc = read32(cpu, 3 * 4);
 	if (cpu->address_error || (cpu->pc & 1)) cpu->fault = KARASHI_M68K_FAULT_ADDRESS;
 	cpu->address_error = false;
 	cpu->prefetch_count = 0;
@@ -837,12 +837,12 @@ static unsigned execute_system(struct karashi_m68k *cpu, uint16_t opcode) {
 			value = pop32(cpu);
 			set_status(cpu, status);
 			if (!cpu->address_error && (value & 1)) address_fault(cpu, value, false, true);
-			cpu->pc = value & ADDRESS_MASK;
+			cpu->pc = value;
 			return 20;
 		case 0x4e75:
 			value = pop32(cpu);
 			if (!cpu->address_error && (value & 1)) address_fault(cpu, value, false, true);
-			cpu->pc = value & ADDRESS_MASK;
+			cpu->pc = value;
 			return 16;
 		case 0x4e76:
 			if (!(cpu->sr & FLAG_V)) return 4;
@@ -852,7 +852,7 @@ static unsigned execute_system(struct karashi_m68k *cpu, uint16_t opcode) {
 			cpu->sr = (uint16_t) ((cpu->sr & 0xff00) | (status & 0x1f));
 			value = pop32(cpu);
 			if (!cpu->address_error && (value & 1)) address_fault(cpu, value, false, true);
-			cpu->pc = value & ADDRESS_MASK;
+			cpu->pc = value;
 			return 20;
 		default: return illegal(cpu);
 	}
@@ -1008,11 +1008,11 @@ static unsigned execute_group4(struct karashi_m68k *cpu, uint16_t opcode) {
 					return jsr_time[index];
 				}
 				push32(cpu, cpu->pc);
-				cpu->pc = address & ADDRESS_MASK;
+				cpu->pc = address;
 				return jsr_time[index];
 			}
 			if (address & 1) address_fault(cpu, address, false, true);
-			cpu->pc = address & ADDRESS_MASK;
+			cpu->pc = address;
 			return jmp_time[index];
 	}
 	if (mode == 0) return size == 4 ? 6 : 4;
@@ -1060,7 +1060,7 @@ static unsigned execute_group5(struct karashi_m68k *cpu, uint16_t opcode) {
 				cpu->d[reg] = (cpu->d[reg] & 0xffff0000) | counter;
 				return 14;
 			}
-			cpu->pc = (base + (uint32_t) (int32_t) displacement) & ADDRESS_MASK;
+			cpu->pc = base + (uint32_t) (int32_t) displacement;
 			if (cpu->pc & 1) {
 				address_fault(cpu, cpu->pc, false, true);
 				cpu->error_pc = cpu->instruction_pc + 4;
@@ -1085,7 +1085,7 @@ static unsigned execute_branch(struct karashi_m68k *cpu, uint16_t opcode) {
 
 	if (code == 1) {
 		push32(cpu, cpu->pc);
-		cpu->pc = (base + (uint32_t) displacement) & ADDRESS_MASK;
+		cpu->pc = base + (uint32_t) displacement;
 		if (!cpu->address_error && (cpu->pc & 1)) {
 			address_fault(cpu, cpu->pc, false, true);
 			cpu->error_pc = cpu->pc;
@@ -1093,7 +1093,7 @@ static unsigned execute_branch(struct karashi_m68k *cpu, uint16_t opcode) {
 		return 18;
 	}
 	if (!condition(cpu, code)) return word ? 12 : 8;
-	cpu->pc = (base + (uint32_t) displacement) & ADDRESS_MASK;
+	cpu->pc = base + (uint32_t) displacement;
 	return 10;
 }
 
@@ -1537,7 +1537,7 @@ INLINE unsigned call_address(struct karashi_m68k *cpu, uint16_t opcode, unsigned
 		return cycles;
 	}
 	push32(cpu, cpu->pc);
-	cpu->pc = address & ADDRESS_MASK;
+	cpu->pc = address;
 	return cycles;
 }
 
@@ -1647,7 +1647,7 @@ static unsigned system_6(struct karashi_m68k *cpu, uint16_t opcode) {
 	if (opcode != 0x4e75) return execute_group4(cpu, opcode);
 	value = pop32(cpu);
 	if (UNLIKELY(value & 1) && !cpu->address_error) address_fault(cpu, value, false, true);
-	cpu->pc = value & ADDRESS_MASK;
+	cpu->pc = value;
 	return 16;
 }
 
@@ -1701,7 +1701,7 @@ static unsigned count_down(struct karashi_m68k *cpu, uint16_t opcode) {
 	counter = (uint16_t) (*value - 1);
 	*value = (*value & 0xffff0000) | counter;
 	if (counter == 0xffff) return 14;
-	cpu->pc = target & ADDRESS_MASK;
+	cpu->pc = target;
 	return 10;
 }
 
@@ -1710,7 +1710,7 @@ static unsigned branch_near(struct karashi_m68k *cpu, uint16_t opcode) {
 
 	if (UNLIKELY(!(opcode & 0xff) || code == 1)) return execute_branch(cpu, opcode);
 	if (!condition(cpu, code)) return 8;
-	cpu->pc = (cpu->pc + (uint32_t) (int32_t) (int8_t) opcode) & ADDRESS_MASK;
+	cpu->pc = cpu->pc + (uint32_t) (int32_t) (int8_t) opcode;
 	return 10;
 }
 
@@ -1803,7 +1803,7 @@ void karashi_m68k_reset(struct karashi_m68k *cpu) {
 	cpu->sr = SR_SUPERVISOR | 0x0700;
 	cpu->a[7] = read32(cpu, 0);
 	cpu->ssp = cpu->a[7];
-	cpu->pc = read32(cpu, 4) & ADDRESS_MASK;
+	cpu->pc = read32(cpu, 4);
 	if (cpu->address_error || (cpu->pc & 1)) cpu->fault = KARASHI_M68K_FAULT_ADDRESS;
 	cpu->address_error = false;
 	cpu->prefetch_count = 0;
@@ -2057,8 +2057,6 @@ bool karashi_m68k_load(struct karashi_m68k *cpu, struct karashi_state_reader *re
 	loaded = karashi_state_read_u8(reader, &fault) && loaded;
 	loaded = karashi_state_read_bool(reader, &cpu->stopped) && loaded;
 	if (!loaded || fault > KARASHI_M68K_FAULT_ILLEGAL || cpu->irq_level > 7 || cpu->prefetch_count > 2) return false;
-	cpu->pc &= ADDRESS_MASK;
-	cpu->prefetch_address &= ADDRESS_MASK;
 	cpu->sr &= SR_IMPLEMENTED;
 	cpu->fault = (enum karashi_m68k_fault) fault;
 	cpu->address_error = false;

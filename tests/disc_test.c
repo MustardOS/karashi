@@ -40,7 +40,12 @@ static void test_drive(struct karashi_disc *disc) {
 	karashi_cdd_answer(&cdd);
 	karashi_cdd_tick(&cdd);
 	assert(cdd.status == KARASHI_CDD_SEEKING);
-	assert(wait_for(&cdd, KARASHI_CDD_PLAYING) > 5);
+	karashi_cdd_answer(&cdd);
+	assert(cdd.reply[0] == KARASHI_CDD_SEEKING);
+	while (cdd.delay > 2) karashi_cdd_tick(&cdd);
+	karashi_cdd_answer(&cdd);
+	assert(cdd.status == KARASHI_CDD_SEEKING && cdd.reply[0] == KARASHI_CDD_PLAYING);
+	wait_for(&cdd, KARASHI_CDD_PLAYING);
 	reached = cdd.sector;
 	assert(reached >= 670 && reached < 680 && !karashi_cdd_on_data(&cdd));
 	order(&cdd, back);
