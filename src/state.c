@@ -3,6 +3,11 @@
 #include <limits.h>
 #include <string.h>
 
+#if defined(__AARCH64EL__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#define KARASHI_ARM_CRC32 1
+#endif
+
 static const uint8_t state_magic[4] = {'K', 'R', 'S', 'H'};
 
 static uint16_t read_u16le(const uint8_t *data) {
@@ -26,6 +31,21 @@ static void write_u32le(uint8_t *data, uint32_t value) {
 }
 
 uint32_t karashi_state_crc32(const uint8_t *data, size_t size) {
+#ifdef KARASHI_ARM_CRC32
+	uint32_t crc = UINT32_MAX;
+	/* The instruction consumes the least significant byte first. */
+	while (size >= sizeof(uint64_t)) {
+		uint64_t word;
+		memcpy(&word, data, sizeof(word));
+		crc = __crc32d(crc, word);
+		data += sizeof(word);
+		size -= sizeof(word);
+	}
+	while (size) {
+		crc = __crc32b(crc, *data++);
+		size--;
+	}
+#else
 	static uint32_t table[256];
 	uint32_t crc = UINT32_MAX;
 	size_t i;
@@ -41,6 +61,7 @@ uint32_t karashi_state_crc32(const uint8_t *data, size_t size) {
 	}
 
 	for (i = 0; i < size; i++) crc = crc >> 8 ^ table[(crc ^ data[i]) & 0xff];
+#endif
 	return ~crc;
 }
 

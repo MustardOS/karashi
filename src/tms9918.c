@@ -94,18 +94,24 @@ static void background_line(const struct karashi_tms9918 *vdp, unsigned y, karas
 	unsigned line = y & 7;
 	unsigned x;
 
-	for (x = 0; x < KARASHI_TMS9918_WIDTH; x++) row[x] = color(vdp, backdrop);
-	if (!(vdp->registers[1] & 0x40)) return;
+	/* Graphics modes overwrite every pixel. Only text has side borders. */
+	if (!(vdp->registers[1] & 0x40)) {
+		const karashi_pixel blank = color(vdp, backdrop);
+		for (x = 0; x < KARASHI_TMS9918_WIDTH; x++) row[x] = blank;
+		return;
+	}
 
 	if (display_mode == MODE_TEXT) {
-		unsigned foreground = vdp->registers[7] >> 4;
+		const karashi_pixel foreground = color(vdp, vdp->registers[7] >> 4);
+		const karashi_pixel background = color(vdp, backdrop);
 		unsigned column;
+		for (x = 0; x < 8; x++) row[x] = row[KARASHI_TMS9918_WIDTH - 1 - x] = background;
 		for (column = 0; column < 40; column++) {
 			uint8_t name = vdp->vram[(name_base + tile_y * 40 + column) & 0x3fff];
 			uint8_t pattern = vdp->vram[(pattern_base + name * 8 + line) & 0x3fff];
 			unsigned pixel;
 			for (pixel = 0; pixel < 6; pixel++) {
-				row[8 + column * 6 + pixel] = color(vdp, (pattern & (0x80 >> pixel)) ? foreground : backdrop);
+				row[8 + column * 6 + pixel] = (pattern & (0x80 >> pixel)) ? foreground : background;
 			}
 		}
 		return;
@@ -124,20 +130,17 @@ static void background_line(const struct karashi_tms9918 *vdp, unsigned y, karas
 			pattern = vdp->vram[((vdp->registers[4] & 4) << 11) | (offset & pattern_mask)];
 			colors = vdp->vram[((vdp->registers[3] & 0x80) << 6) | (offset & color_mask)];
 		} else if (display_mode == MODE_MULTICOLOR) {
-			pattern = vdp->vram[(pattern_base + name * 8 + ((y >> 2) & 7)) & 0x3fff];
-			colors = pattern;
+			colors = vdp->vram[(pattern_base + name * 8 + ((y >> 2) & 7)) & 0x3fff];
+			pattern = 0xf0; /* Four pixels of each color. */
 		} else {
 			pattern = vdp->vram[(pattern_base + name * 8 + line) & 0x3fff];
 			colors = vdp->vram[(color_base + (name >> 3)) & 0x3fff];
 		}
 
-		for (pixel = 0; pixel < 8; pixel++) {
-			unsigned selected;
-			if (display_mode == MODE_MULTICOLOR) selected = pixel < 4 ? colors >> 4 : colors & 15;
-			else selected = (pattern & (0x80 >> pixel)) ? colors >> 4 : colors & 15;
-			if (!selected) selected = backdrop;
-			row[x * 8 + pixel] = color(vdp, selected);
-		}
+		const karashi_pixel foreground = color(vdp, (colors & 0xf0) ? colors >> 4 : backdrop);
+		const karashi_pixel background = color(vdp, (colors & 0x0f) ? colors & 15 : backdrop);
+		for (pixel = 0; pixel < 8; pixel++)
+			row[x * 8 + pixel] = (pattern & (0x80 >> pixel)) ? foreground : background;
 	}
 }
 

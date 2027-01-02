@@ -70,6 +70,20 @@ static void test_ports_and_palette(void) {
 	assert(vdp.cram[1] == 0x0a5f);
 }
 
+static void test_palette_banks(void) {
+	struct karashi_smsvdp vdp;
+	mode4(&vdp);
+	for (unsigned i = 0; i < 32; i++) {
+		write_color(&vdp, i, (uint8_t) i);
+		solid_tile(&vdp, i, i & 15);
+		vdp.tms.vram[0x3800 + 2 * i] = (uint8_t) i;
+		/* Priority is independent of palette selection. */
+		vdp.tms.vram[0x3801 + 2 * i] = (i >= 16 ? 8 : 0) | (i & 1 ? 16 : 0);
+	}
+	karashi_smsvdp_begin_line(&vdp, 0, row);
+	for (unsigned x = 0; x < KARASHI_SMSVDP_WIDTH; x++) assert(row[x] == vdp.colors[x / 8]);
+}
+
 static void test_background(void) {
 	struct karashi_smsvdp vdp;
 	unsigned name = 0x3800;
@@ -281,6 +295,7 @@ static void test_state(void) {
 
 int main(void) {
 	test_ports_and_palette();
+	test_palette_banks();
 	test_background();
 	test_sprites();
 	test_interrupts_and_counters();

@@ -11,7 +11,8 @@
 
 static unsigned video_frames;
 static size_t audio_frames;
-static unsigned input_polls;
+static unsigned input_polls, mask_polls, single_samples;
+static bool masks;
 static unsigned keyboard_polls;
 static unsigned expected_width = 256;
 static unsigned expected_height = 192;
@@ -76,6 +77,7 @@ static uint64_t hash_bytes(uint64_t hash, const void *data, size_t size) {
 }
 
 static bool environment(unsigned command, void *data) {
+	if (command == RETRO_ENVIRONMENT_GET_INPUT_BITMASKS) return masks;
 	if (command == RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY) {
 		*(const char **) data = system_directory;
 		return system_directory[0] != 0;
@@ -138,6 +140,7 @@ static void video(const void *data, unsigned width, unsigned height, size_t pitc
 }
 
 static void audio(int16_t left, int16_t right) {
+	single_samples++;
 	(void) left;
 	(void) right;
 }
@@ -160,6 +163,11 @@ static int16_t input_state(unsigned port, unsigned device, unsigned index, unsig
 	}
 	assert(device == RETRO_DEVICE_JOYPAD);
 	assert(index == 0);
+	if (masks) {
+		assert(id == RETRO_DEVICE_ID_JOYPAD_MASK);
+		mask_polls++;
+		return port == 0 ? (int16_t) 0x8001 : 0;
+	}
 	if (port < 4 && id < 32) input_ids[port] |= UINT32_C(1) << id;
 	return port == 0 && id == RETRO_DEVICE_ID_JOYPAD_B;
 }
@@ -512,6 +520,18 @@ int main(int argc, char **argv) {
 	remove_bios("32X_G_BIOS.BIN");
 	remove_bios("32X_M_BIOS.BIN");
 	remove_bios("32X_S_BIOS.BIN");
+	deinit();
+	masks = true;
+	set_audio_sample_batch(NULL);
+	init();
+	expected_height = 192;
+	game.path = "mask.sg";
+	game.data = diagnostic;
+	game.size = sizeof(diagnostic);
+	assert(load_game(&game));
+	run();
+	assert(mask_polls == 2 && single_samples >= 800);
+	unload_game();
 	deinit();
 	dlclose(library);
 	rmdir(system_directory);

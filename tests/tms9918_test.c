@@ -43,6 +43,22 @@ static void test_vram_and_interrupt(void) {
 	assert(!karashi_tms9918_interrupt(&vdp));
 }
 
+static void test_text_borders_and_blanking(void) {
+	struct karashi_tms9918 vdp;
+	karashi_tms9918_reset(&vdp);
+	write_register(&vdp, 1, 0x50);
+	write_register(&vdp, 2, 6);
+	write_register(&vdp, 7, 0xf4);
+	vdp.vram[0] = 0xfc;
+	memset(frame, 0, sizeof(frame));
+	karashi_tms9918_render_line(&vdp, 0, frame);
+	for (unsigned x = 0; x < KARASHI_TMS9918_WIDTH; x++)
+		assert(frame[x] == vdp.palette[x < 8 || x >= KARASHI_TMS9918_WIDTH - 8 ? 4 : 15]);
+	write_register(&vdp, 1, 0x10);
+	karashi_tms9918_render_line(&vdp, 0, frame);
+	for (unsigned x = 0; x < KARASHI_TMS9918_WIDTH; x++) assert(frame[x] == vdp.palette[4]);
+}
+
 static void test_graphics_one(void) {
 	struct karashi_tms9918 vdp;
 
@@ -153,6 +169,7 @@ static void test_fifth_sprite(void) {
 
 int main(void) {
 	test_vram_and_interrupt();
+	test_text_borders_and_blanking();
 	test_graphics_one();
 	test_graphics_two_and_multicolor();
 	test_sprites();

@@ -7,6 +7,7 @@
 #include "sms.h"
 #include "state.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,9 @@ static retro_audio_sample_t audio_cb;
 static retro_audio_sample_batch_t audio_batch_cb;
 static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
+static bool input_bitmasks;
+static uint16_t joypads[KARASHI_MD_CONTROLLER_PORTS];
+static unsigned sampled_ports;
 static karashi_pixel video_frame[KARASHI_WIDTH * KARASHI_HEIGHT];
 static int16_t audio_frame[KARASHI_AUDIO_FRAMES * 2];
 static uint8_t *content_data;
@@ -326,7 +330,13 @@ static bool sms_active(void) {
 }
 
 static bool pressed(unsigned port, unsigned id) {
-	return input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, id) != 0;
+	if (!input_bitmasks) return input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, id) != 0;
+	if (port >= KARASHI_MD_CONTROLLER_PORTS || id >= 16) return false;
+	if (!(sampled_ports & (1u << port))) {
+		joypads[port] = (uint16_t) input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+		sampled_ports |= 1u << port;
+	}
+	return (joypads[port] & (1u << id)) != 0;
 }
 
 static int analog_axis(unsigned port, unsigned axis) {
@@ -570,15 +580,19 @@ static bool load_state(const void *data, size_t size) {
 	if (reader.version != KARASHI_STATE_VERSION || reader.system != (uint16_t) content_system) return false;
 
 	if (content_system == KARASHI_SYSTEM_SG1000) {
-		sg1000_scratch = sg1000;
+		/* Output buffers from video onward remain live and are regenerated on the next frame. */
+		const size_t machine_size = offsetof(struct karashi_sg1000, video);
+		memcpy(&sg1000_scratch, &sg1000, machine_size);
 		if (!karashi_sg1000_load(&sg1000_scratch, &reader) || !karashi_state_reader_finished(&reader)) return false;
-		sg1000 = sg1000_scratch;
+		memcpy(&sg1000, &sg1000_scratch, machine_size);
 		return true;
 	}
 	if (sms_active()) {
-		sms_scratch = sms;
+		/* Output buffers from video onward remain live and are regenerated on the next frame. */
+		const size_t machine_size = offsetof(struct karashi_sms, video);
+		memcpy(&sms_scratch, &sms, machine_size);
 		if (!karashi_sms_load(&sms_scratch, &reader) || !karashi_state_reader_finished(&reader)) return false;
-		sms = sms_scratch;
+		memcpy(&sms, &sms_scratch, machine_size);
 		return true;
 	}
 	if (md_active()) {
@@ -643,8 +657,18 @@ static void fallback_audio(int16_t left, int16_t right) {
 }
 
 static size_t fallback_audio_batch(const int16_t *data, size_t frames) {
-	(void) data;
+	if (audio_cb != fallback_audio)
+		for (size_t i = 0; i < frames; ++i) audio_cb(data[2 * i], data[2 * i + 1]);
 	return frames;
+}
+
+static void deliver_audio(const int16_t *data, size_t frames) {
+	while (frames) {
+		size_t used = audio_batch_cb(data, frames);
+		if (!used || used >= frames) break;
+		data += used * 2;
+		frames -= used;
+	}
 }
 
 static void fallback_input_poll(void) {
@@ -726,6 +750,7 @@ void retro_init(void) {
 	if (!audio_batch_cb) audio_batch_cb = fallback_audio_batch;
 	if (!input_poll_cb) input_poll_cb = fallback_input_poll;
 	if (!input_state_cb) input_state_cb = fallback_input_state;
+	input_bitmasks = environment_cb && environment_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL);
 	controller_enabled[0] = true;
 	controller_enabled[1] = true;
 	controller_enabled[2] = true;
@@ -812,6 +837,7 @@ void retro_run(void) {
 	apply_option_updates();
 	apply_cheats();
 	input_poll_cb();
+	sampled_ports = 0;
 	if (content_system == KARASHI_SYSTEM_SG1000) {
 		karashi_sg1000_set_controller(&sg1000, 0, read_pad(0));
 		karashi_sg1000_set_controller(&sg1000, 1, read_pad(1));
@@ -819,7 +845,7 @@ void retro_run(void) {
 		karashi_sg1000_set_pause(&sg1000, pressed(0, RETRO_DEVICE_ID_JOYPAD_START));
 		karashi_sg1000_run_frame(&sg1000);
 		video_cb(sg1000.video, KARASHI_WIDTH, KARASHI_HEIGHT, KARASHI_WIDTH * sizeof(sg1000.video[0]));
-		audio_batch_cb(sg1000.audio, sg1000.audio_frames);
+		deliver_audio(sg1000.audio, sg1000.audio_frames);
 		return;
 	}
 	if (sms_active()) {
@@ -845,7 +871,7 @@ void retro_run(void) {
 			}
 			video_cb(sms.skip_video ? NULL : sms.video, KARASHI_WIDTH, video_height, KARASHI_WIDTH * sizeof(sms.video[0]));
 		}
-		audio_batch_cb(sms.audio, sms.audio_frames);
+		deliver_audio(sms.audio, sms.audio_frames);
 		return;
 	}
 	if (md_active()) {
@@ -863,13 +889,13 @@ void retro_run(void) {
 			if (environment_cb) environment_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &info.geometry);
 		}
 		video_cb(md.video, md.width, md.height, KARASHI_MD_WIDTH * sizeof(md.video[0]));
-		audio_batch_cb(md.audio, md.audio_frames);
+		deliver_audio(md.audio, md.audio_frames);
 		return;
 	}
-	(void) input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+	(void) pressed(0, RETRO_DEVICE_ID_JOYPAD_START);
 	diagnostic_frame();
 	video_cb(video_frame, KARASHI_WIDTH, KARASHI_HEIGHT, KARASHI_WIDTH * sizeof(video_frame[0]));
-	audio_batch_cb(audio_frame, KARASHI_AUDIO_FRAMES);
+	deliver_audio(audio_frame, KARASHI_AUDIO_FRAMES);
 }
 
 size_t retro_serialize_size(void) {

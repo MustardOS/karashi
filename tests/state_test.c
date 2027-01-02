@@ -35,6 +35,17 @@ int main(void) {
 	uint32_t value32;
 	uint64_t value64;
 
+	expect_u64("empty checksum", karashi_state_crc32(NULL, 0), 0);
+	expect_u64("CRC32 check vector", karashi_state_crc32((const uint8_t *) "123456789", 9), UINT32_C(0xcbf43926));
+	for (size_t i = 0; i < sizeof(state); i++) state[i] = (uint8_t) (i * 37);
+	uint32_t crc = UINT32_MAX;
+	for (size_t i = 1; i < sizeof(state); i++) {
+		crc ^= state[i];
+		for (unsigned bit = 0; bit < 8; bit++)
+			crc = (crc >> 1) ^ ((crc & 1) ? UINT32_C(0xedb88320) : 0);
+		expect_u64("unaligned checksum", karashi_state_crc32(state + 1, i), ~crc);
+	}
+
 	expect_true("begin writer", karashi_state_writer_begin(&writer, state, sizeof(state), 4, 7));
 	expect_true("write u8", karashi_state_write_u8(&writer, UINT8_C(0xa5)));
 	expect_true("write u16", karashi_state_write_u16(&writer, UINT16_C(0x1234)));

@@ -2,6 +2,10 @@
 
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #define VRAM_MASK 0x3fff
 #define STATUS_FRAME 0x80
 #define STATUS_OVERFLOW 0x40
@@ -270,9 +274,24 @@ static void mode4_line(struct karashi_smsvdp *vdp, unsigned line, karashi_pixel 
 		sprite_line(vdp, line, indices);
 		if (registers[0] & 0x20) memset(indices, backdrop, 8);
 	} else {
-		memset(indices, backdrop, sizeof(indices));
+		const karashi_pixel blank = vdp->colors[backdrop];
+		for (x = 0; x < KARASHI_SMSVDP_WIDTH; x++) row[x] = blank;
+		return;
 	}
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+	/* Split the 32 RGB565 colours into two byte tables. Ignore sprite priority. */
+	_Static_assert(sizeof(karashi_pixel) == 2 && KARASHI_SMSVDP_WIDTH % 16 == 0, "Expected whole RGB565 vectors");
+	const uint8x16x2_t first = vld2q_u8((const uint8_t *) vdp->colors);
+	const uint8x16x2_t second = vld2q_u8((const uint8_t *) (vdp->colors + 16));
+	const uint8x16x2_t even = {{first.val[0], second.val[0]}};
+	const uint8x16x2_t odd = {{first.val[1], second.val[1]}};
+	for (x = 0; x < KARASHI_SMSVDP_WIDTH; x += 16) {
+		const uint8x16_t index = vandq_u8(vld1q_u8(indices + x), vdupq_n_u8(31));
+		const uint8x16x2_t pixels = {{vqtbl2q_u8(even, index), vqtbl2q_u8(odd, index)}};
+		vst2q_u8((uint8_t *) (row + x), pixels);
+	}
+#else
 	for (x = 0; x < KARASHI_SMSVDP_WIDTH; x += 8) {
 		uint64_t packed;
 		memcpy(&packed, indices + x, sizeof(packed));
@@ -285,6 +304,7 @@ static void mode4_line(struct karashi_smsvdp *vdp, unsigned line, karashi_pixel 
 		row[x + 6] = vdp->colors[(packed >> 48) & 0x1f];
 		row[x + 7] = vdp->colors[(packed >> 56) & 0x1f];
 	}
+#endif
 }
 
 void karashi_smsvdp_begin_line(struct karashi_smsvdp *vdp, unsigned line, karashi_pixel *row) {

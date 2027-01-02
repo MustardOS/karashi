@@ -83,6 +83,11 @@ static unsigned high_ticks(struct karashi_sn76489 *psg, unsigned channel, unsign
 
 	if (channel < 3 && period <= 1) return ticks;
 	if (!psg->counter[channel] || psg->counter[channel] > period * 2u) psg->counter[channel] = period;
+	/* No edge in this sample. Preserve the counter even on muted channels. */
+	if (ticks < psg->counter[channel]) {
+		psg->counter[channel] -= ticks;
+		return (channel < 3 ? (psg->outputs & bit) : (psg->lfsr & 1)) ? ticks : 0;
+	}
 	while (ticks) {
 		unsigned span = psg->counter[channel] < ticks ? psg->counter[channel] : ticks;
 		bool level = channel < 3 ? (psg->outputs & bit) != 0 : (psg->lfsr & 1) != 0;
@@ -126,7 +131,9 @@ void karashi_sn76489_generate(struct karashi_sn76489 *psg, int16_t *stereo,
 			if (ticks) {
 				int high = (int) high_ticks(psg, channel, ticks);
 				int peak = amplitude[psg->volume[channel]];
-				if (peak) level = divide_ticks(peak * (2 * high - (int) ticks), ticks);
+				if (!high) level = -peak;
+				else if (high == (int) ticks) level = peak;
+				else if (peak) level = divide_ticks(peak * (2 * high - (int) ticks), ticks);
 			}
 			if (psg->stereo & (0x10 << channel)) left += level;
 			if (psg->stereo & (0x01 << channel)) right += level;
